@@ -1,5 +1,20 @@
 [
   {
+    "id": "2a6a1324-b522-4126-9dd1-a5cd211009e2",
+    "originalUrl": "/api/images/2a6a1324-b522-4126-9dd1-a5cd211009e2_original.png",
+    "processedUrl": "/api/images/2a6a1324-b522-4126-9dd1-a5cd211009e2_processed.png",
+    "createdAt": "2026-07-17T17:24:08.755754+00:00",
+    "filename": "gen-fbad03d2-2f9a-4de8-945e-3c5dc6aa7532.png",
+    "intensity": "strong",
+    "options": {
+      "jitterEdges": true,
+      "addImperfections": true,
+      "varyShrading": true,
+      "breakSymmetry": true,
+      "handDither": true
+    }
+  },
+  {
     "id": "bdf87a9c-1240-479f-8ba9-7d2be17d6746",
     "originalUrl": "/api/images/bdf87a9c-1240-479f-8ba9-7d2be17d6746_original.png",
     "processedUrl": "/api/images/bdf87a9c-1240-479f-8ba9-7d2be17d6746_processed.png",
