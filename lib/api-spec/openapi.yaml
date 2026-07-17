@@ -111,7 +111,7 @@ components:
           format: binary
         intensity:
           type: string
-          enum: [gentle, medium, strong]
+          enum: [gentle, medium, strong, extreme]
           default: medium
         jitterEdges:
           type: boolean
@@ -128,6 +128,18 @@ components:
         handDither:
           type: boolean
           default: true
+        heavyEdgeJitter:
+          type: boolean
+          default: false
+        strongDither:
+          type: boolean
+          default: false
+        highImperfection:
+          type: boolean
+          default: false
+        maxAsymmetry:
+          type: boolean
+          default: false
 
     HumanizeOptions:
       type: object

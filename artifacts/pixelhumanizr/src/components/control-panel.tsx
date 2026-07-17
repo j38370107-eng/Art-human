@@ -1,4 +1,4 @@
-import { Upload, Cpu, Fingerprint, Scissors, Palette, Loader2 } from 'lucide-react';
+import { Upload, Cpu, Fingerprint, Scissors, Palette, Loader2, Zap } from 'lucide-react';
 import { useState, useRef } from 'react';
 import { getGetGalleryQueryKey } from '@workspace/api-client-react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -15,13 +15,18 @@ interface UploadState {
 
 export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void }) {
   const [upload, setUpload] = useState<UploadState>({ file: null, previewUrl: null });
-  const [intensity, setIntensity] = useState<'gentle' | 'medium' | 'strong'>('medium');
+  const [intensity, setIntensity] = useState<'gentle' | 'medium' | 'strong' | 'extreme'>('medium');
   const [options, setOptions] = useState({
     jitterEdges: true,
     addImperfections: false,
     varyShrading: false,
     breakSymmetry: true,
-    handDither: false
+    handDither: false,
+    // Advanced flags
+    heavyEdgeJitter: false,
+    strongDither: false,
+    highImperfection: false,
+    maxAsymmetry: false,
   });
   
   const [isPending, setIsPending] = useState(false);
@@ -32,25 +37,17 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      setUpload({
-        file,
-        previewUrl: URL.createObjectURL(file)
-      });
+      setUpload({ file, previewUrl: URL.createObjectURL(file) });
     }
   };
 
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-  };
+  const handleDragOver = (e: React.DragEvent) => { e.preventDefault(); };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
     if (file && file.type.startsWith('image/')) {
-      setUpload({
-        file,
-        previewUrl: URL.createObjectURL(file)
-      });
+      setUpload({ file, previewUrl: URL.createObjectURL(file) });
     }
   };
 
@@ -66,11 +63,9 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
 
     setIsPending(true);
     try {
-      // Use native fetch — the generated hook serializes as JSON which breaks multipart
       const response = await fetch('/api/humanize', {
         method: 'POST',
         body: formData,
-        // Do NOT set Content-Type; browser fills in multipart boundary automatically
       });
 
       if (!response.ok) {
@@ -96,6 +91,28 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
     }
   };
 
+  const intensityLevels = [
+    { id: 'gentle',  label: 'Lvl 1: Gentle (Subtle)',      icon: <Cpu className="w-4 h-4" /> },
+    { id: 'medium',  label: 'Lvl 2: Medium (Standard)',     icon: <Fingerprint className="w-4 h-4" /> },
+    { id: 'strong',  label: 'Lvl 3: Strong (Aggressive)',   icon: <Scissors className="w-4 h-4" /> },
+    { id: 'extreme', label: 'Lvl 4: Extreme (Max Attack)',  icon: <Zap className="w-4 h-4" />, highlight: true },
+  ] as const;
+
+  const baseFlags = [
+    { id: 'jitterEdges',      label: 'Jitter Edges' },
+    { id: 'addImperfections', label: 'Add Imperfections' },
+    { id: 'varyShrading',     label: 'Vary Shading' },
+    { id: 'breakSymmetry',    label: 'Break Symmetry' },
+    { id: 'handDither',       label: 'Hand Dither' },
+  ] as const;
+
+  const advancedFlags = [
+    { id: 'heavyEdgeJitter',  label: 'Heavy Edge Jitter',   desc: 'Wobble + 55% edge displacement' },
+    { id: 'strongDither',     label: 'Strong Dither',        desc: 'Bayer + random + luma-weighted' },
+    { id: 'highImperfection', label: 'High Imperfection',    desc: 'Missing pixels, wear, stray marks' },
+    { id: 'maxAsymmetry',     label: 'Max Asymmetry',        desc: 'Aggressive L/R symmetry breaking' },
+  ] as const;
+
   return (
     <div className="flex flex-col gap-6 border-2 border-primary bg-card p-4">
       {/* Upload Zone */}
@@ -114,7 +131,7 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
         />
         {upload.previewUrl ? (
           <div className="flex flex-col items-center gap-4 w-full">
-            <img src={upload.previewUrl} alt="Preview" className="max-h-[200px] object-contain pixelated" style={{ imageRendering: 'pixelated' }} />
+            <img src={upload.previewUrl} alt="Preview" className="max-h-[200px] object-contain" style={{ imageRendering: 'pixelated' }} />
             <div className="font-mono text-xs text-primary bg-background border border-primary px-2 py-1">
               {upload.file?.name}
             </div>
@@ -134,6 +151,7 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
 
       {/* Controls */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        {/* Intensity */}
         <div className="space-y-4">
           <h3 className="font-serif text-sm text-secondary uppercase border-b border-secondary/30 pb-2">Intensity Level</h3>
           <RadioGroup 
@@ -141,14 +159,17 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
             onValueChange={(val: any) => setIntensity(val)}
             className="flex flex-col gap-3"
           >
-            {[
-              { id: 'gentle', label: 'Lvl 1: Gentle (Subtle)', icon: <Cpu className="w-4 h-4" /> },
-              { id: 'medium', label: 'Lvl 2: Medium (Standard)', icon: <Fingerprint className="w-4 h-4" /> },
-              { id: 'strong', label: 'Lvl 3: Strong (Aggressive)', icon: <Scissors className="w-4 h-4" /> },
-            ].map(lvl => (
-              <div key={lvl.id} className="flex items-center space-x-2 border border-border p-2 hover:bg-muted/50 cursor-pointer">
+            {intensityLevels.map(lvl => (
+              <div
+                key={lvl.id}
+                className={`flex items-center space-x-2 border p-2 hover:bg-muted/50 cursor-pointer ${
+                  'highlight' in lvl && lvl.highlight
+                    ? 'border-yellow-500/60 bg-yellow-500/5'
+                    : 'border-border'
+                }`}
+              >
                 <RadioGroupItem value={lvl.id} id={lvl.id} className="text-primary border-primary" />
-                <Label htmlFor={lvl.id} className="flex flex-1 items-center gap-2 cursor-pointer text-sm">
+                <Label htmlFor={lvl.id} className={`flex flex-1 items-center gap-2 cursor-pointer text-sm ${'highlight' in lvl && lvl.highlight ? 'text-yellow-400' : ''}`}>
                   {lvl.icon} {lvl.label}
                 </Label>
               </div>
@@ -156,20 +177,15 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
           </RadioGroup>
         </div>
 
+        {/* Algorithm Flags */}
         <div className="space-y-4">
           <h3 className="font-serif text-sm text-secondary uppercase border-b border-secondary/30 pb-2">Algorithm Flags</h3>
           <div className="flex flex-col gap-3">
-            {[
-              { id: 'jitterEdges', label: 'Jitter Edges', state: options.jitterEdges },
-              { id: 'addImperfections', label: 'Add Imperfections', state: options.addImperfections },
-              { id: 'varyShrading', label: 'Vary Shading', state: options.varyShrading },
-              { id: 'breakSymmetry', label: 'Break Symmetry', state: options.breakSymmetry },
-              { id: 'handDither', label: 'Hand Dither', state: options.handDither },
-            ].map(opt => (
+            {baseFlags.map(opt => (
               <div key={opt.id} className="flex items-center space-x-2">
                 <Checkbox 
                   id={opt.id} 
-                  checked={opt.state} 
+                  checked={options[opt.id]} 
                   onCheckedChange={(c) => setOptions(prev => ({ ...prev, [opt.id]: !!c }))}
                   className="border-primary data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground rounded-none"
                 />
@@ -180,10 +196,35 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
         </div>
       </div>
 
+      {/* Advanced flags */}
+      <div className="space-y-3 border border-yellow-500/30 bg-yellow-500/5 p-3">
+        <h3 className="font-serif text-sm text-yellow-400 uppercase border-b border-yellow-500/30 pb-2 flex items-center gap-2">
+          <Zap className="w-3.5 h-3.5" /> Advanced Attack Flags
+        </h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {advancedFlags.map(opt => (
+            <div key={opt.id} className="flex items-start space-x-2">
+              <Checkbox 
+                id={opt.id} 
+                checked={options[opt.id]} 
+                onCheckedChange={(c) => setOptions(prev => ({ ...prev, [opt.id]: !!c }))}
+                className="mt-0.5 border-yellow-500/60 data-[state=checked]:bg-yellow-500 data-[state=checked]:text-black rounded-none"
+              />
+              <div>
+                <Label htmlFor={opt.id} className="text-sm font-mono cursor-pointer text-yellow-300">{opt.label}</Label>
+                <p className="text-xs text-muted-foreground mt-0.5">{opt.desc}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
       <Button 
         onClick={handleProcess} 
         disabled={!upload.file || isPending}
-        className="w-full h-16 rounded-none font-serif text-xl tracking-widest relative overflow-hidden group hover:bg-primary/90"
+        className={`w-full h-16 rounded-none font-serif text-xl tracking-widest relative overflow-hidden group ${
+          intensity === 'extreme' ? 'bg-yellow-500 hover:bg-yellow-400 text-black' : 'hover:bg-primary/90'
+        }`}
         variant="default"
       >
         {isPending ? (
@@ -193,8 +234,8 @@ export function ControlPanel({ onProcessed }: { onProcessed: (data: any) => void
           </span>
         ) : (
           <span className="flex items-center gap-3">
-            <Palette className="w-6 h-6 group-hover:scale-110 transition-transform" />
-            HUMANIZE
+            {intensity === 'extreme' ? <Zap className="w-6 h-6 group-hover:scale-110 transition-transform" /> : <Palette className="w-6 h-6 group-hover:scale-110 transition-transform" />}
+            {intensity === 'extreme' ? 'EXTREME HUMANIZE' : 'HUMANIZE'}
           </span>
         )}
       </Button>

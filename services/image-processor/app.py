@@ -72,12 +72,16 @@ def humanize_image():
     """
     Accepts multipart/form-data with:
       - file: image file (PNG, JPEG, GIF, BMP)
-      - intensity: gentle | medium | strong  (default: medium)
-      - jitterEdges: bool  (default: true)
-      - addImperfections: bool  (default: true)
-      - varyShrading: bool  (default: true)
-      - breakSymmetry: bool  (default: true)
-      - handDither: bool  (default: true)
+      - intensity: gentle | medium | strong | extreme  (default: medium)
+      - jitterEdges: bool
+      - addImperfections: bool
+      - varyShrading: bool
+      - breakSymmetry: bool
+      - handDither: bool
+      - heavyEdgeJitter: bool  (NEW)
+      - strongDither: bool     (NEW)
+      - highImperfection: bool (NEW)
+      - maxAsymmetry: bool     (NEW)
     Returns a GalleryItem JSON object.
     """
     if "file" not in request.files:
@@ -93,7 +97,7 @@ def humanize_image():
 
     # Parse options
     intensity = request.form.get("intensity", "medium").lower()
-    if intensity not in ("gentle", "medium", "strong"):
+    if intensity not in ("gentle", "medium", "strong", "extreme"):
         intensity = "medium"
 
     def _bool(key: str, default: bool = True) -> bool:
@@ -106,6 +110,10 @@ def humanize_image():
         "varyShrading":     _bool("varyShrading"),
         "breakSymmetry":    _bool("breakSymmetry"),
         "handDither":       _bool("handDither"),
+        "heavyEdgeJitter":  _bool("heavyEdgeJitter", default=False),
+        "strongDither":     _bool("strongDither",    default=False),
+        "highImperfection": _bool("highImperfection", default=False),
+        "maxAsymmetry":     _bool("maxAsymmetry",    default=False),
     }
 
     # Process image
@@ -118,6 +126,10 @@ def humanize_image():
             vary_shading=options["varyShrading"],
             break_symmetry=options["breakSymmetry"],
             hand_dither=options["handDither"],
+            heavy_edge_jitter=options["heavyEdgeJitter"],
+            strong_dither=options["strongDither"],
+            high_imperfection=options["highImperfection"],
+            max_asymmetry=options["maxAsymmetry"],
         )
     except Exception as e:
         return jsonify({"error": f"Processing failed: {str(e)}"}), 500
@@ -129,44 +141,31 @@ def humanize_image():
 
     # Save original as PNG
     try:
-        from PIL import Image
-        orig_img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-        orig_buf = io.BytesIO()
-        orig_img.save(orig_buf, format="PNG", compress_level=6)
-        with open(IMAGES_DIR / original_filename, "wb") as f:
-            f.write(orig_buf.getvalue())
+        orig_img = __import__("PIL.Image", fromlist=["Image"]).open(io.BytesIO(raw_bytes))
+        orig_path = IMAGES_DIR / original_filename
+        orig_img.save(str(orig_path), format="PNG")
     except Exception:
         with open(IMAGES_DIR / original_filename, "wb") as f:
             f.write(raw_bytes)
 
+    # Save processed
     with open(IMAGES_DIR / processed_filename, "wb") as f:
         f.write(processed_bytes)
 
-    # Build gallery item
+    # Build gallery entry
     now = datetime.now(timezone.utc).isoformat()
-    original_name = file.filename or "image.png"
     item = {
         "id": item_id,
         "originalUrl": _image_url(original_filename),
         "processedUrl": _image_url(processed_filename),
         "createdAt": now,
-        "filename": original_name,
+        "filename": file.filename,
         "intensity": intensity,
         "options": options,
     }
 
-    # Prepend to gallery (newest first)
     gallery = _load_gallery()
     gallery.insert(0, item)
-    # Keep max 50 items
-    if len(gallery) > 50:
-        # Delete files for old items
-        for old in gallery[50:]:
-            for key in ("originalUrl", "processedUrl"):
-                fn = old.get(key, "").split("/")[-1]
-                if fn:
-                    (IMAGES_DIR / fn).unlink(missing_ok=True)
-        gallery = gallery[:50]
     _save_gallery(gallery)
 
     return jsonify(item), 200
@@ -174,32 +173,33 @@ def humanize_image():
 
 @app.route("/gallery", methods=["GET"])
 def get_gallery():
+    """Return the gallery, newest first."""
     return jsonify(_load_gallery()), 200
 
 
 @app.route("/gallery/<item_id>", methods=["DELETE"])
 def delete_gallery_item(item_id: str):
+    """Delete a gallery item and its images."""
     gallery = _load_gallery()
-    item = next((g for g in gallery if g["id"] == item_id), None)
-    if item is None:
+    new_gallery = [i for i in gallery if i["id"] != item_id]
+    if len(new_gallery) == len(gallery):
         return jsonify({"error": "Not found"}), 404
 
-    # Delete image files
-    for key in ("originalUrl", "processedUrl"):
-        fn = item.get(key, "").split("/")[-1]
-        if fn:
-            (IMAGES_DIR / fn).unlink(missing_ok=True)
+    # Remove image files
+    for suffix in ("_original.png", "_processed.png"):
+        path = IMAGES_DIR / f"{item_id}{suffix}"
+        if path.exists():
+            path.unlink()
 
-    gallery = [g for g in gallery if g["id"] != item_id]
-    _save_gallery(gallery)
+    _save_gallery(new_gallery)
     return "", 204
 
 
-@app.route("/healthz")
+@app.route("/healthz", methods=["GET"])
 def health():
     return jsonify({"status": "ok"}), 200
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("FLASK_PORT", 6800))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port)

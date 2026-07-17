@@ -1,0 +1,32 @@
+This is an update to the existing PixelHumanizr Ultra project. The humanizer recently got the knight down to 39% on one detector but it's back to 99% on another — fix this regression and make the humanizer much stronger and more consistent.
+
+Improve the humanize() function with these targeted enhancements:
+
+1. **Stronger Frequency & Pattern Breaking**
+   - Enhance FFT filtering to better suppress repetitive grid patterns, uniform shading blocks, and AI-specific frequency signatures in armor, cloak, and metal areas.
+
+2. **More Aggressive Edge & Outline Humanization**
+   - Increase edge jitter strength (especially on armor plates, cloak edges, sword, cross symbols, and hood).
+   - Add more natural wobble + variable pixel hardness on all major outlines.
+
+3. **Improved Shading & Dithering**
+   - Break up the overly uniform metal/cloth shading with stronger, varied hand-style dithering (combine multiple dither methods).
+   - Add more pronounced per-pixel color and brightness micro-variations across all regions.
+
+4. **Better Human Error & Asymmetry Injection**
+   - Increase subtle imperfections: more random missing/extra pixels, slight asymmetry on repeated elements (crosses, armor segments), natural wear on sword/boots/cloak.
+   - Add light "hand redraw" simulation on high-contrast areas.
+
+5. **Multi-Pass + Randomization**
+   - Run 3-4 iterative passes with different random seeds.
+   - Final multiple PNG compression/re-encode cycles.
+
+Add or improve these controls:
+- Intensity levels: Medium / Strong / Extreme (make Extreme more aggressive)
+- Toggles: "Heavy Edge Jitter", "Strong Dither", "High Imperfection", "Max Asymmetry"
+
+Prioritize changes that directly attack what detectors still flag in the knight sprite (clean edges, uniform shading, repetitive patterns).
+
+Update only the humanizer code and related processing functions. Keep the rest of the app unchanged. Make it more effective so we can get and stay below 30-40% consistently.
+
+Apply these improvements now and show the key updated code sections.
