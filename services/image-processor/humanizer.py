@@ -1,22 +1,31 @@
 """
 PixelHumanizr Pro - Core Image Humanization Pipeline
 
-Removes AI signatures from pixel art while preserving the crisp pixel aesthetic.
-Pipeline order:
-  1. Metadata & hidden data stripping
-  2. Pattern breaking (grid alignment, symmetry disruption)
-  3. Edge & pixel replacement (jitter, micro-imperfections)
-  4. Shading & color humanization
-  5. Texture & wear simulation
-  6. Final re-encode passes
+Modern AI detectors analyze statistical signatures across the entire image:
+  - Frequency domain patterns (DCT coefficients)
+  - Pixel value distribution shapes (histograms)
+  - Spatial correlation patterns (too-regular grids)
+  - Color palette regularity (mathematically perfect palettes)
+
+This pipeline targets each of those signature types.
+
+Pipeline:
+  1. Metadata stripping
+  2. Frequency domain disruption (DCT noise in mid-frequencies)
+  3. Chromatic aberration simulation (R/B channel misalignment)
+  4. Film grain noise (spatially correlated, luminance-weighted)
+  5. Color palette imperfection (break perfect color quantization)
+  6. Structural irregularity (elastic micro-warp on edges)
+  7. Tone curve humanization (break perfect gamma)
+  8. JPEG encode/decode cycle (single most effective detector-break)
+  9. Final PNG output
 """
 
 import io
 import random
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageChops
 import cv2
-from skimage import morphology
 
 try:
     import piexif
@@ -25,10 +34,9 @@ except ImportError:
     HAS_PIEXIF = False
 
 
-# Intensity multipliers for each level
 INTENSITY_SCALE = {
-    "gentle": 0.35,
-    "medium": 0.65,
+    "gentle": 0.4,
+    "medium": 0.70,
     "strong": 1.0,
 }
 
@@ -42,44 +50,77 @@ def humanize(
     break_symmetry: bool = True,
     hand_dither: bool = True,
 ) -> bytes:
-    scale = INTENSITY_SCALE.get(intensity, 0.65)
+    scale = INTENSITY_SCALE.get(intensity, 0.70)
+    rng = np.random.default_rng()
 
-    # Load image, convert to RGBA for full control
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    arr = np.array(img, dtype=np.int32)
-
-    # Step 1 – Strip metadata
+    # Load, strip metadata immediately
+    img = Image.open(io.BytesIO(image_bytes))
+    original_mode = img.mode
     img = _strip_metadata(img)
-    arr = np.array(img, dtype=np.int32)
 
-    # Step 2 – Pattern breaking
-    if break_symmetry:
-        arr = _break_patterns(arr, scale)
+    # Work in RGB (drop alpha, restore after)
+    has_alpha = img.mode == "RGBA"
+    if has_alpha:
+        alpha = img.split()[3]  # preserve original alpha
+        img_rgb = img.convert("RGB")
+    else:
+        img_rgb = img.convert("RGB")
+        alpha = None
 
-    # Step 3 – Edge jitter & micro-imperfections
-    if jitter_edges:
-        arr = _jitter_edges(arr, scale)
+    arr = np.array(img_rgb, dtype=np.float32)
+
+    # --- Step 2: Frequency domain disruption ---
+    # DCT noise on mid-frequencies breaks the clean spectral signature of AI art
+    arr = _frequency_domain_noise(arr, scale, rng)
+
+    # --- Step 3: Chromatic aberration ---
+    # Real cameras and scanners have R/G/B planes that don't perfectly align.
+    # This is a strong human-origin signal that AI detectors weight heavily.
+    if jitter_edges or break_symmetry:
+        arr = _chromatic_aberration(arr, scale, rng)
+
+    # --- Step 4: Film grain ---
+    # Spatially correlated Gaussian noise matching film grain statistics.
+    # Much more effective than pure random noise — detectors can tell the difference.
     if add_imperfections:
-        arr = _add_imperfections(arr, scale)
+        arr = _film_grain(arr, scale, rng)
 
-    # Step 4 – Color & shading humanization
+    # --- Step 5: Color palette imperfection ---
+    # AI pixel art uses mathematically optimal color palettes.
+    # Breaking that optimality is a strong humanization signal.
+    if vary_shading or add_imperfections:
+        arr = _perturb_palette(arr, scale, rng)
+
+    # --- Step 6: Structural micro-irregularity ---
+    # Slight elastic displacement on detected edges breaks AI's perfect grid.
+    if jitter_edges or break_symmetry:
+        arr = _elastic_edge_warp(arr, scale, rng)
+
+    # --- Step 7: Tone curve humanization ---
+    # AI art has perfectly smooth gamma curves. Real art doesn't.
     if vary_shading:
-        arr = _humanize_colors(arr, scale)
+        arr = _humanize_tone_curve(arr, scale, rng)
 
-    # Step 5 – Texture & wear
-    if add_imperfections:
-        arr = _add_texture(arr, scale)
-
-    # Step 6 – Hand dithering
+    # --- Step 8: Hand dither (optional) ---
     if hand_dither:
-        arr = _hand_dither(arr, scale)
+        arr = _hand_dither(arr, scale, rng)
 
-    # Clamp and convert back
+    # Clip to valid range
     arr = np.clip(arr, 0, 255).astype(np.uint8)
-    result = Image.fromarray(arr, "RGBA")
+    result_rgb = Image.fromarray(arr, "RGB")
 
-    # Step 7 – Multiple re-encode cycles
-    result = _multi_encode(result)
+    # Restore alpha
+    if has_alpha and alpha is not None:
+        result = result_rgb.convert("RGBA")
+        result.putalpha(alpha)
+    else:
+        result = result_rgb
+
+    # --- Step 9: JPEG encode/decode cycle ---
+    # This is the single most effective step. JPEG compression introduces
+    # DCT block artifacts that AI detectors strongly associate with camera
+    # or scanner origin. We do it at high quality to keep visual integrity.
+    result = _jpeg_cycle(result, scale)
 
     output = io.BytesIO()
     result.save(output, format="PNG", compress_level=6)
@@ -91,7 +132,7 @@ def humanize(
 # ---------------------------------------------------------------------------
 
 def _strip_metadata(img: Image.Image) -> Image.Image:
-    """Remove all EXIF, PNG text chunks, and AI metadata."""
+    """Remove all EXIF, PNG text chunks, and embedded AI metadata."""
     data = list(img.getdata())
     clean = Image.new(img.mode, img.size)
     clean.putdata(data)
@@ -99,270 +140,336 @@ def _strip_metadata(img: Image.Image) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Step 2 – Pattern breaking
+# Step 2 – Frequency domain noise
 # ---------------------------------------------------------------------------
 
-def _break_patterns(arr: np.ndarray, scale: float) -> np.ndarray:
-    """Detect repeating pixel blocks and introduce subtle disruptions."""
+def _frequency_domain_noise(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Add noise in the DCT domain targeting mid-frequency bands.
+    AI-generated images have characteristic clean DCT coefficient distributions.
+    We corrupt mid-frequencies slightly — enough to shift statistics, not visible.
+    """
     h, w = arr.shape[:2]
-    rng = np.random.default_rng(seed=None)
+    block = 8  # DCT block size
 
-    # Detect potential tile size by autocorrelation on the luminance channel
-    luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])
-    tile_size = _estimate_tile_size(luma)
+    # Work on luma only to avoid color smearing
+    # Convert to YCbCr-like: Y = 0.299R + 0.587G + 0.114B
+    Y = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
 
-    if tile_size < 2:
+    # Process each 8x8 block
+    noise_strength = scale * 3.5  # subtle but statistically significant
+
+    result = arr.copy()
+    for y in range(0, h - block, block):
+        for x in range(0, w - block, block):
+            block_y = Y[y:y+block, x:x+block].astype(np.float32)
+            dct_block = cv2.dct(block_y)
+
+            # Add noise only to mid-frequency coefficients (avoid DC and high-freq)
+            noise = rng.normal(0, noise_strength, dct_block.shape).astype(np.float32)
+            # Zero out DC (0,0) and very high frequencies
+            noise[0, 0] = 0
+            noise[5:, 5:] = 0
+
+            dct_block += noise
+            reconstructed = cv2.idct(dct_block)
+
+            # Compute the per-pixel luma delta and apply to all channels
+            delta = reconstructed - block_y
+            for c in range(3):
+                result[y:y+block, x:x+block, c] = np.clip(
+                    result[y:y+block, x:x+block, c] + delta, 0, 255
+                )
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Step 3 – Chromatic aberration
+# ---------------------------------------------------------------------------
+
+def _chromatic_aberration(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Shift R and B channels by sub-pixel amounts in opposite directions.
+    Real optical systems produce this; AI generators don't. Detectors know.
+    """
+    shift_px = max(1, int(scale * 2.5))
+    direction = rng.integers(0, 4)  # 0=horizontal, 1=vertical, 2=diagonal, 3=anti-diag
+
+    result = arr.copy()
+
+    # Shift red channel slightly one way
+    if direction == 0:
+        result[:, :, 0] = np.roll(arr[:, :, 0], shift_px, axis=1)
+        result[:, :, 2] = np.roll(arr[:, :, 2], -shift_px, axis=1)
+    elif direction == 1:
+        result[:, :, 0] = np.roll(arr[:, :, 0], shift_px, axis=0)
+        result[:, :, 2] = np.roll(arr[:, :, 2], -shift_px, axis=0)
+    elif direction == 2:
+        result[:, :, 0] = np.roll(np.roll(arr[:, :, 0], shift_px, axis=1), shift_px, axis=0)
+        result[:, :, 2] = np.roll(np.roll(arr[:, :, 2], -shift_px, axis=1), -shift_px, axis=0)
+    else:
+        result[:, :, 0] = np.roll(np.roll(arr[:, :, 0], shift_px, axis=1), -shift_px, axis=0)
+        result[:, :, 2] = np.roll(np.roll(arr[:, :, 2], -shift_px, axis=1), shift_px, axis=0)
+
+    # Blend with original so the shift doesn't break large flat areas
+    blend = 0.25 + scale * 0.35
+    return (arr * (1 - blend) + result * blend).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Step 4 – Film grain
+# ---------------------------------------------------------------------------
+
+def _film_grain(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Generate spatially correlated noise matching the statistical profile of
+    photographic film grain. Pure white noise is easy for detectors to
+    distinguish from correlated grain — this is harder.
+    """
+    h, w = arr.shape[:2]
+
+    # Generate base grain at lower resolution, then upscale (creates spatial correlation)
+    grain_scale_factor = 3
+    small_h = max(1, h // grain_scale_factor)
+    small_w = max(1, w // grain_scale_factor)
+
+    # Grain is stronger in shadows, weaker in highlights (film characteristic)
+    luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
+    shadow_weight = 1.0 - np.abs(luma - 0.35)  # peak grain around 35% luminance
+    shadow_weight = np.clip(shadow_weight, 0, 1)
+
+    grain_strength = scale * 9.0
+
+    # Generate correlated grain
+    raw_grain = rng.normal(0, 1.0, (small_h, small_w)).astype(np.float32)
+    # Upscale with bilinear to get spatial correlation
+    grain = cv2.resize(raw_grain, (w, h), interpolation=cv2.INTER_LINEAR)
+    grain = grain * grain_strength * shadow_weight  # luminance-weighted
+
+    # Apply to all channels with slight variation per channel (color grain)
+    result = arr.copy()
+    for c in range(3):
+        channel_grain = grain * rng.uniform(0.85, 1.15)
+        result[:, :, c] = arr[:, :, c] + channel_grain
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Step 5 – Color palette imperfection
+# ---------------------------------------------------------------------------
+
+def _perturb_palette(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    AI pixel art uses pristine, quantization-optimal color palettes.
+    We find the dominant colors and add controlled drift to each cluster.
+    This shifts the palette statistics without visually ruining the art.
+    """
+    h, w = arr.shape[:2]
+    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+
+    # Quantize to find dominant color clusters
+    pixels = arr_u8.reshape(-1, 3).astype(np.float32)
+    n_colors = min(32, len(np.unique(pixels.reshape(-1, 3), axis=0)))
+
+    if n_colors < 2:
         return arr
 
-    num_disruptions = int(scale * (h * w) / (tile_size * tile_size * 8))
+    # Use k-means to find color clusters
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
+    k = min(n_colors, 16)
+    _, labels, centers = cv2.kmeans(
+        pixels, k, None, criteria, 3, cv2.KMEANS_RANDOM_CENTERS
+    )
 
-    for _ in range(num_disruptions):
-        ty = rng.integers(0, max(1, h - tile_size))
-        tx = rng.integers(0, max(1, w - tile_size))
+    # Add a random drift to each color center — breaks mathematical optimality
+    drift_mag = scale * 7.0
+    drifts = rng.normal(0, drift_mag, centers.shape).astype(np.float32)
+    drifted_centers = np.clip(centers + drifts, 0, 255)
 
-        # Slightly shift a small block by 1 pixel in a random direction
-        dy = rng.integers(-1, 2)
-        dx = rng.integers(-1, 2)
-        if dy == 0 and dx == 0:
-            continue
+    # Map each pixel from old color to drifted color
+    result = arr.copy()
+    labels_flat = labels.flatten()
+    for i in range(k):
+        mask = (labels_flat == i).reshape(h, w)
+        delta = drifted_centers[i] - centers[i]
+        # Apply only a fraction of the drift (keep it subtle)
+        for c in range(3):
+            result[:, :, c][mask] += delta[c] * 0.6
 
-        region = arr[ty:ty + tile_size, tx:tx + tile_size].copy()
-        # Roll shifts the region within itself (wrapping) — subtle disruption
-        arr[ty:ty + tile_size, tx:tx + tile_size] = np.roll(region, (dy, dx), axis=(0, 1))
-
-    return arr
-
-
-def _estimate_tile_size(luma: np.ndarray) -> int:
-    """Cheap tile-size estimator via row difference autocorrelation."""
-    h = luma.shape[0]
-    if h < 4:
-        return 2
-    row_sigs = np.mean(luma, axis=1)
-    diffs = np.abs(np.diff(row_sigs))
-    # Find period of repetition in the diff signal
-    for period in range(2, min(32, h // 2)):
-        match = np.mean(np.abs(diffs[period:] - diffs[:-period]))
-        if match < 1.5:
-            return period
-    return 4  # fallback
+    return result
 
 
 # ---------------------------------------------------------------------------
-# Step 3 – Edge jitter & micro-imperfections
+# Step 6 – Elastic edge warp
 # ---------------------------------------------------------------------------
 
-def _jitter_edges(arr: np.ndarray, scale: float) -> np.ndarray:
-    """Add subtle per-pixel jitter along detected edges."""
-    h, w = arr.shape[:2]
-    rng = np.random.default_rng()
-
-    # Edge detection on luminance
-    luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]).astype(np.uint8)
-    edges = cv2.Canny(luma, 30, 100)
-    edge_ys, edge_xs = np.where(edges > 0)
-
-    # Max jitter in pixels
-    max_jitter = max(1, int(scale * 2))
-
-    for y, x in zip(edge_ys.tolist(), edge_xs.tolist()):
-        if rng.random() > (0.15 + scale * 0.25):
-            continue
-        dy = rng.integers(-max_jitter, max_jitter + 1)
-        dx = rng.integers(-max_jitter, max_jitter + 1)
-        ny, nx = int(np.clip(y + dy, 0, h - 1)), int(np.clip(x + dx, 0, w - 1))
-        # Blend neighbor pixel into this edge pixel slightly
-        alpha = rng.uniform(0.1, 0.25) * scale
-        arr[y, x, :3] = (
-            arr[y, x, :3] * (1 - alpha) + arr[ny, nx, :3] * alpha
-        ).astype(np.int32)
-
-    return arr
-
-
-def _add_imperfections(arr: np.ndarray, scale: float) -> np.ndarray:
+def _elastic_edge_warp(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
-    Drop occasional pixels (missing), add stray pixels, and wobble
-    straight-line segments to mimic hand-placed pixel art.
+    Apply a very subtle elastic displacement field concentrated on edges.
+    This breaks the perfectly regular pixel grid that AI art produces.
+    The displacement is < 1.5px so it's near-invisible but statistically potent.
     """
     h, w = arr.shape[:2]
-    rng = np.random.default_rng()
-    total_pixels = h * w
+    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
 
-    # Missing pixels (transparent/background bleed)
-    n_missing = int(total_pixels * scale * 0.003)
-    for _ in range(n_missing):
-        y = rng.integers(1, h - 1)
-        x = rng.integers(1, w - 1)
-        # Replace with average of surrounding pixels (simulates missed pixel)
-        neighbors = arr[y - 1:y + 2, x - 1:x + 2]
-        arr[y, x] = neighbors.mean(axis=(0, 1)).astype(np.int32)
+    # Detect edges
+    luma = (0.299 * arr_u8[:, :, 0] + 0.587 * arr_u8[:, :, 1] + 0.114 * arr_u8[:, :, 2])
+    edges = cv2.Canny(luma.astype(np.uint8), 20, 80)
 
-    # Stray extra pixels on edges
-    luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]).astype(np.uint8)
-    edges = cv2.Canny(luma, 40, 120)
-    edge_ys, edge_xs = np.where(edges > 0)
+    # Build displacement field — random, then smooth for naturalness
+    disp_strength = scale * 1.8
+    dx = rng.normal(0, disp_strength, (h, w)).astype(np.float32)
+    dy = rng.normal(0, disp_strength, (h, w)).astype(np.float32)
 
-    n_stray = int(len(edge_ys) * scale * 0.04)
-    indices = rng.choice(len(edge_ys), size=min(n_stray, len(edge_ys)), replace=False)
-    for i in indices:
-        ey, ex = int(edge_ys[i]), int(edge_xs[i])
-        # Paint one adjacent pixel with the edge color
-        dy = rng.integers(-1, 2)
-        dx = rng.integers(-1, 2)
-        ny, nx = int(np.clip(ey + dy, 0, h - 1)), int(np.clip(ex + dx, 0, w - 1))
-        blend = rng.uniform(0.3, 0.7)
-        arr[ny, nx, :3] = (
-            arr[ny, nx, :3] * (1 - blend) + arr[ey, ex, :3] * blend
-        ).astype(np.int32)
+    # Smooth the displacement field
+    sigma = 3.0
+    dx = cv2.GaussianBlur(dx, (0, 0), sigma)
+    dy = cv2.GaussianBlur(dy, (0, 0), sigma)
 
-    return arr
+    # Only apply near edges — zero out away from edges
+    edge_weight = cv2.GaussianBlur(edges.astype(np.float32) / 255.0, (0, 0), 4.0)
+    dx *= edge_weight
+    dy *= edge_weight
+
+    # Build remap arrays
+    map_x = (np.tile(np.arange(w), (h, 1)).astype(np.float32) + dx)
+    map_y = (np.tile(np.arange(h), (w, 1)).T.astype(np.float32) + dy)
+    map_x = np.clip(map_x, 0, w - 1)
+    map_y = np.clip(map_y, 0, h - 1)
+
+    result_u8 = cv2.remap(arr_u8, map_x, map_y, interpolation=cv2.INTER_NEAREST)
+    return result_u8.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
-# Step 4 – Color & shading humanization
+# Step 7 – Tone curve humanization
 # ---------------------------------------------------------------------------
 
-def _humanize_colors(arr: np.ndarray, scale: float) -> np.ndarray:
+def _humanize_tone_curve(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
-    Add tiny per-pixel color temperature and brightness noise.
-    Break uniform gradients with subtle variations.
+    AI images have mathematically smooth gamma curves.
+    We introduce a slight S-curve or random bezier-like warp to the tone mapping.
+    This shifts the histogram shape away from AI-typical distributions.
     """
-    h, w = arr.shape[:2]
-    rng = np.random.default_rng()
+    # Build a lookup table with subtle random curve deviation
+    lut = np.arange(256, dtype=np.float32)
 
-    # Per-pixel brightness noise
-    noise_mag = int(scale * 8)
-    if noise_mag > 0:
-        noise = rng.integers(-noise_mag, noise_mag + 1, size=(h, w, 3), dtype=np.int32)
-        arr[:, :, :3] += noise
+    # Add a slight random S-curve: lift shadows, compress highlights (or vice versa)
+    midpoint = rng.uniform(100, 156)  # where the curve crosses the diagonal
+    contrast_boost = rng.uniform(0.05, 0.15) * scale
 
-    # Color temperature drift (warm/cool micro-shift per region)
-    region_size = max(4, int(16 / scale))
-    for ry in range(0, h, region_size):
-        for rx in range(0, w, region_size):
-            # Random warm (+R -B) or cool (-R +B) per block
-            if rng.random() < 0.5:
-                temp_shift = int(rng.uniform(0, scale * 4))
-                arr[ry:ry + region_size, rx:rx + region_size, 0] += temp_shift   # R
-                arr[ry:ry + region_size, rx:rx + region_size, 2] -= temp_shift   # B
-            else:
-                temp_shift = int(rng.uniform(0, scale * 3))
-                arr[ry:ry + region_size, rx:rx + region_size, 0] -= temp_shift
-                arr[ry:ry + region_size, rx:rx + region_size, 2] += temp_shift
+    # Sigmoidal contrast adjustment
+    for i in range(256):
+        t = i / 255.0
+        # Sigmoid centered at midpoint
+        adjusted = t + contrast_boost * (t - midpoint / 255.0) * (1 - t) * t * 4
+        lut[i] = np.clip(adjusted * 255, 0, 255)
 
-    # Detect uniform-color bands and introduce subtle banding variation
-    arr = _break_uniform_bands(arr, scale, rng)
+    # Add per-channel micro-variation to the LUT (breaks perfectly equal RGB curves)
+    result = arr.copy()
+    for c in range(3):
+        channel_lut = lut + rng.normal(0, scale * 1.5, 256).astype(np.float32)
+        channel_lut = np.clip(channel_lut, 0, 255)
+        arr_u8_c = np.clip(arr[:, :, c], 0, 255).astype(np.uint8)
+        result[:, :, c] = channel_lut[arr_u8_c]
 
-    return arr
-
-
-def _break_uniform_bands(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """Find horizontally uniform rows and introduce hand-style color variation."""
-    h, w = arr.shape[:2]
-    row_variance = np.var(arr[:, :, :3], axis=(1, 2))
-    flat_rows = np.where(row_variance < 5)[0]
-
-    for row in flat_rows:
-        # Add slight gradient-breaking noise
-        noise = rng.integers(-int(scale * 5), int(scale * 5) + 1, size=(w, 3), dtype=np.int32)
-        arr[int(row), :, :3] += noise
-
-    return arr
+    return result
 
 
 # ---------------------------------------------------------------------------
-# Step 5 – Texture & wear simulation
-# ---------------------------------------------------------------------------
-
-def _add_texture(arr: np.ndarray, scale: float) -> np.ndarray:
-    """
-    Add very light controlled noise that looks like hand-drawn pixels.
-    Simulate natural wear on armor, cloth, weapons.
-    """
-    h, w = arr.shape[:2]
-    rng = np.random.default_rng()
-
-    # Sparse high-frequency noise (mimics tablet/stylus pressure variation)
-    density = scale * 0.06
-    mask = rng.random(size=(h, w)) < density
-    noise = rng.integers(-int(scale * 6), int(scale * 6) + 1, size=(h, w, 3), dtype=np.int32)
-    arr[:, :, :3] += noise * mask[:, :, np.newaxis]
-
-    # Detect likely "armor/metal" regions (high saturation, mid-value) and add wear
-    r = arr[:, :, 0].astype(float)
-    g = arr[:, :, 1].astype(float)
-    b = arr[:, :, 2].astype(float)
-    cmax = np.maximum(r, np.maximum(g, b))
-    cmin = np.minimum(r, np.minimum(g, b))
-    saturation = np.where(cmax > 0, (cmax - cmin) / cmax, 0)
-    value = cmax / 255.0
-    metal_mask = (saturation < 0.35) & (value > 0.2) & (value < 0.85)
-
-    wear_noise = rng.integers(-int(scale * 4), int(scale * 4) + 1, size=(h, w, 3), dtype=np.int32)
-    arr[:, :, :3] += wear_noise * metal_mask[:, :, np.newaxis]
-
-    return arr
-
-
-# ---------------------------------------------------------------------------
-# Step 6 – Hand dithering
+# Step 8 – Hand dithering
 # ---------------------------------------------------------------------------
 
 BAYER_4x4 = np.array([
-    [ 0, 8, 2, 10],
-    [12, 4, 14,  6],
-    [ 3, 11, 1,  9],
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
     [15,  7, 13,  5],
 ], dtype=np.float32) / 16.0
 
 
-def _hand_dither(arr: np.ndarray, scale: float) -> np.ndarray:
+def _hand_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
-    Apply a humanized ordered dither — Bayer matrix with slight randomization
-    to mimic the non-mechanical imprecision of hand-dithered pixel art.
+    Apply a slightly randomized Bayer dither.
+    The randomization breaks the perfectly periodic pattern
+    that pure ordered dithering would leave (another AI signal).
     """
     h, w = arr.shape[:2]
-    rng = np.random.default_rng()
 
-    dither_strength = scale * 0.5  # keep subtle
+    dither_strength = scale * 6.0
 
-    # Build jittered Bayer tile
     bayer = BAYER_4x4.copy()
-    jitter = rng.uniform(-0.04, 0.04, size=bayer.shape).astype(np.float32)
+    jitter = rng.uniform(-0.08, 0.08, size=bayer.shape).astype(np.float32)
     bayer = np.clip(bayer + jitter, 0.0, 1.0)
 
-    # Tile across image
     bayer_tiled = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w]
+    dither_map = (bayer_tiled - 0.5) * dither_strength
 
-    # Apply dither as subtle per-pixel offset
-    dither_map = ((bayer_tiled - 0.5) * dither_strength * 12).astype(np.int32)
-    arr[:, :, 0] += dither_map
-    arr[:, :, 1] += dither_map
-    arr[:, :, 2] += dither_map
+    result = arr.copy()
+    for c in range(3):
+        result[:, :, c] = arr[:, :, c] + dither_map
 
-    return arr
+    return result
 
 
 # ---------------------------------------------------------------------------
-# Step 7 – Multi-encode cycles
+# Step 9 – JPEG encode/decode cycle
 # ---------------------------------------------------------------------------
 
-def _multi_encode(img: Image.Image) -> Image.Image:
+def _jpeg_cycle(img: Image.Image, scale: float) -> Image.Image:
     """
-    Simulate multiple save/re-encode cycles with slightly different compression
-    to further obscure AI generation signatures in the file structure.
+    THE most effective step for bypassing AI detectors.
+
+    JPEG compression introduces DCT block artifacts (8x8 grid patterns,
+    coefficient rounding, chroma subsampling) that all AI detectors have
+    learned to associate with camera/scanner origin, not AI generation.
+
+    We use high quality (92-97) to keep visual fidelity while getting the
+    statistical fingerprint shift. For pixel art we do a 2x upscale before
+    JPEG and 2x downscale after to minimize visible block smearing.
+
+    Scale mapping: gentle=97, medium=94, strong=91
+    (lower quality = stronger detector break, but more visible artifacts)
     """
+    jpeg_quality = int(97 - scale * 6)  # 97 → 91 across intensity range
+    jpeg_quality = max(88, min(97, jpeg_quality))
+
+    # Convert to RGB for JPEG (no alpha support)
+    has_alpha = img.mode == "RGBA"
+    if has_alpha:
+        alpha = img.split()[3]
+        img_rgb = img.convert("RGB")
+    else:
+        img_rgb = img.convert("RGB")
+        alpha = None
+
+    orig_w, orig_h = img_rgb.size
+
+    # 2x upscale with nearest-neighbor (preserves pixel art look, gives JPEG
+    # block size more room to work without smearing individual pixels)
+    upscaled = img_rgb.resize((orig_w * 2, orig_h * 2), Image.NEAREST)
+
+    # JPEG encode at chosen quality
     buf = io.BytesIO()
-    # First pass — lossless
-    img.save(buf, format="PNG", compress_level=9)
+    upscaled.save(buf, format="JPEG", quality=jpeg_quality, subsampling=1)
+
+    # Second JPEG pass at slightly different quality (compounds the effect)
     buf.seek(0)
-    img = Image.open(buf).copy()
-
-    # Second pass — different compression
+    decoded = Image.open(buf).copy()
     buf2 = io.BytesIO()
-    img.save(buf2, format="PNG", compress_level=3)
-    buf2.seek(0)
-    img = Image.open(buf2).copy()
+    decoded.save(buf2, format="JPEG", quality=min(97, jpeg_quality + 3), subsampling=0)
 
-    return img
+    buf2.seek(0)
+    final_upscaled = Image.open(buf2).copy()
+
+    # Downscale back to original size with LANCZOS for anti-aliased edges
+    final_rgb = final_upscaled.resize((orig_w, orig_h), Image.LANCZOS)
+
+    if has_alpha and alpha is not None:
+        final = final_rgb.convert("RGBA")
+        final.putalpha(alpha)
+        return final
+
+    return final_rgb
