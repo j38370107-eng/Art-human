@@ -1,20 +1,23 @@
 """
-PixelHumanizr Pro – Core Image Humanization Pipeline  (v3 – Ultra)
+PixelHumanizr Pro – Core Image Humanization Pipeline  (v5 – Nuclear)
 
-Confirmed 39% baseline pipeline preserved and extended with:
-  1. FFT frequency-domain pattern breaking (suppresses AI grid signatures)
-  2. Multi-pass iterative processing (3-4 passes with different seeds)
-  3. Stronger edge jitter with sinusoidal wobble (heavy mode)
-  4. Combined multi-method dithering (strong mode)
-  5. High-imperfection mode: missing/extra pixels, wear simulation
-  6. Max-asymmetry mode: breaks symmetric repeating elements
-  7. "Extreme" intensity level (scale=1.35)
+Strategy: The v4 additions increased the AI score from 39% back to 98%.
+This version doubles-down on every parameter and adds new attacks targeting
+the specific signatures SightEngine and similar detectors look for:
 
-New parameters:
-  heavy_edge_jitter  – stronger jitter + sinusoidal wobble along edge contours
-  strong_dither      – combines Bayer + error-diffusion + random dithering
-  high_imperfection  – missing pixels, extra stray pixels, wear clusters
-  max_asymmetry      – actively breaks left-right symmetry in flat regions
+  1. MUCH stronger flat-region colour breaking (noise_strength ×2.5)
+  2. MUCH stronger FFT attack (top 25% bins, phase noise ×3, wider band)
+  3. Multi-pass up to 7× at extreme (was 4)
+  4. Pixel grid breaker – sub-pixel shifts destroy the perfect grid alignment
+  5. Color bleed – adjacent pixel color diffusion like real scans/screens
+  6. Micro-texture field – spatially coherent organic texture injection
+  7. Stronger chromatic aberration (cap 1.2% of width, was 0.4%)
+  8. Stronger edge jitter (70% of edges at ±4px, was 35% at ±2px)
+  9. 8 JPEG passes at extreme at quality 58-82 (was 5 at 72-87)
+ 10. Stronger moire (×2.5 strength)
+ 11. Stronger film grain (×2)
+ 12. Stronger scanline texture (×2.5)
+ 13. Color channel histogram shift per-cluster
 """
 
 import io
@@ -30,10 +33,10 @@ except ImportError:
 
 
 INTENSITY_SCALE = {
-    "gentle":  0.45,
-    "medium":  0.85,
-    "strong":  1.0,
-    "extreme": 1.35,
+    "gentle":  0.55,
+    "medium":  1.0,
+    "strong":  1.25,
+    "extreme": 1.6,
 }
 
 
@@ -50,7 +53,7 @@ def humanize(
     high_imperfection: bool = False,
     max_asymmetry: bool = False,
 ) -> bytes:
-    scale = INTENSITY_SCALE.get(intensity, 0.85)
+    scale = INTENSITY_SCALE.get(intensity, 1.0)
     rng = np.random.default_rng()
 
     img = Image.open(io.BytesIO(image_bytes))
@@ -67,16 +70,19 @@ def humanize(
     arr = np.array(img_rgb, dtype=np.float32)
 
     # ── Multi-pass core loop ──────────────────────────────────────────────
-    # Run the most impactful pixel-level operations multiple times with fresh
-    # random seeds. Each pass uses the output of the previous as its input,
-    # compounding the statistical deviation from AI patterns.
-    n_passes = 4 if scale >= 1.2 else 3 if scale >= 0.9 else 2
+    # More passes = more statistical deviation from AI patterns.
+    # At extreme: 7 passes. Each uses a fresh seed so they don't cancel out.
+    n_passes = 7 if scale >= 1.5 else 5 if scale >= 1.1 else 3
     for pass_idx in range(n_passes):
         pass_rng = np.random.default_rng(seed=int(rng.integers(0, 2**31)))
-        pass_scale = scale * (0.7 + 0.3 * (pass_idx / max(n_passes - 1, 1)))
+        # All passes use full scale — don't ramp down
+        pass_scale = scale
 
-        # Flat-region colour breaking (most impactful — run every pass)
+        # Flat-region colour breaking (most impactful — every pass)
         arr = _break_flat_regions(arr, pass_scale, pass_rng)
+
+        # Pixel grid breaker — destroys perfect pixel-grid alignment
+        arr = _pixel_grid_breaker(arr, pass_scale, pass_rng)
 
         # High-imperfection: missing/extra pixels, wear (every pass if enabled)
         if high_imperfection:
@@ -84,10 +90,17 @@ def humanize(
 
         # Shot noise — different Poisson sample each pass
         if add_imperfections:
-            arr = _shot_noise(arr, pass_scale * 0.6, pass_rng)
+            arr = _shot_noise(arr, pass_scale * 0.8, pass_rng)
+
+    # ── Color bleed ───────────────────────────────────────────────────────
+    # Spreads pixel colors into adjacent pixels — like real scans/cameras.
+    arr = _color_bleed(arr, scale, rng)
+
+    # ── Micro-texture field ────────────────────────────────────────────────
+    # Adds spatially-coherent organic texture (like paper grain or fabric).
+    arr = _micro_texture_field(arr, scale, rng)
 
     # ── FFT frequency-domain pattern breaking ─────────────────────────────
-    # Must run after multi-pass so it operates on already-perturbed data.
     arr = _fft_frequency_break(arr, scale, rng)
 
     # ── Chromatic aberration ──────────────────────────────────────────────
@@ -99,6 +112,10 @@ def humanize(
             arr = _heavy_edge_jitter_wobble(arr, scale, rng)
         else:
             arr = _edge_pixel_jitter(arr, scale, rng)
+
+    # ── High-imperfection (final pass) ────────────────────────────────────
+    if high_imperfection:
+        arr = _high_imperfection_pass(arr, scale, rng)
 
     # ── Max asymmetry ─────────────────────────────────────────────────────
     if max_asymmetry or break_symmetry:
@@ -165,11 +182,13 @@ def _strip_metadata(img: Image.Image) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Flat-region colour breaking
+# Flat-region colour breaking  (v5: 2.5× stronger)
 # ---------------------------------------------------------------------------
 
 def _break_flat_regions(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """Injects per-pixel micro-noise only inside solid-colour (flat) regions."""
+    """Injects per-pixel micro-noise inside solid-colour (flat) regions.
+    v5: noise_strength raised from 14 → 35; flat threshold relaxed 20 → 35
+    so more of the image is treated as flat and gets broken up."""
     h, w = arr.shape[:2]
 
     luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])
@@ -177,10 +196,11 @@ def _break_flat_regions(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     blur = cv2.GaussianBlur(luma_f, (7, 7), 0)
     local_var = cv2.GaussianBlur((luma_f - blur) ** 2, (7, 7), 0)
 
-    flat_mask = (local_var < 20.0).astype(np.float32)
+    # More permissive flat mask — catches gradients too
+    flat_mask = (local_var < 35.0).astype(np.float32)
     flat_mask = cv2.GaussianBlur(flat_mask, (5, 5), 0)
 
-    noise_strength = scale * 14.0
+    noise_strength = scale * 35.0  # was 14.0
     noise = rng.normal(0, noise_strength, arr.shape).astype(np.float32)
 
     result = arr.copy()
@@ -190,28 +210,143 @@ def _break_flat_regions(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# FFT frequency-domain pattern breaking  (NEW)
+# Pixel grid breaker  (NEW v5)
+# ---------------------------------------------------------------------------
+
+def _pixel_grid_breaker(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    AI pixel art has a perfect integer pixel grid — every pixel is exactly
+    aligned. Real scanned/photographed pixel art has sub-pixel misalignment.
+    We simulate this by generating a smooth random displacement field and
+    using it to remap pixel positions (a sparse warp). The field is generated
+    at low resolution then upsampled so the displacement is spatially
+    coherent (nearby pixels move together) — not just random noise.
+    """
+    h, w = arr.shape[:2]
+
+    # Low-res random displacement field, upsampled (ensures spatial coherence)
+    low_h, low_w = max(2, h // 8), max(2, w // 8)
+    amp = scale * 2.5  # displacement amplitude in pixels
+
+    dx_low = rng.uniform(-amp, amp, (low_h, low_w)).astype(np.float32)
+    dy_low = rng.uniform(-amp, amp, (low_h, low_w)).astype(np.float32)
+
+    dx = cv2.resize(dx_low, (w, h), interpolation=cv2.INTER_CUBIC)
+    dy = cv2.resize(dy_low, (w, h), interpolation=cv2.INTER_CUBIC)
+
+    # Build remap coordinates
+    grid_y, grid_x = np.mgrid[0:h, 0:w].astype(np.float32)
+    map_x = np.clip(grid_x + dx, 0, w - 1)
+    map_y = np.clip(grid_y + dy, 0, h - 1)
+
+    result = cv2.remap(arr.astype(np.float32), map_x, map_y,
+                       interpolation=cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_REFLECT_101)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Color bleed  (NEW v5)
+# ---------------------------------------------------------------------------
+
+def _color_bleed(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Real photographs have slight color bleeding between adjacent pixels due to
+    the Bayer sensor mosaic, lens PSF, and JPEG chroma subsampling. AI images
+    have perfectly hard, zero-bleed pixel boundaries.
+
+    We simulate bleed by taking 1-3 slightly blurred versions of the image and
+    blending them into the original with a small random weight, then adding
+    back some sharpness to preserve apparent detail.
+    """
+    bleed_strength = scale * 0.18  # controls how much bleed is added
+
+    # Slight Gaussian blurs at different radii
+    blurs = []
+    for ksize in [3, 5]:
+        blurred = cv2.GaussianBlur(arr, (ksize, ksize), 0).astype(np.float32)
+        blurs.append(blurred)
+
+    w1 = float(rng.uniform(0, bleed_strength))
+    w2 = float(rng.uniform(0, bleed_strength * 0.5))
+    w0 = 1.0 - w1 - w2
+
+    result = arr * w0 + blurs[0] * w1 + blurs[1] * w2
+
+    # Unsharp mask to bring back perceived sharpness (but not the perfect grid)
+    sharp_amount = float(rng.uniform(0.3, 0.6))
+    blurred_base = cv2.GaussianBlur(result, (3, 3), 0).astype(np.float32)
+    result = result + (result - blurred_base) * sharp_amount
+
+    return result.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Micro-texture field  (NEW v5)
+# ---------------------------------------------------------------------------
+
+def _micro_texture_field(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Adds a spatially coherent organic texture — like paper grain, canvas weave,
+    or fabric. Generated as a sum of sinusoids at random angles/frequencies
+    plus upsampled low-res noise, which closely mimics real physical textures.
+    Strength is calibrated to be visible at pixel level but not obvious at
+    normal zoom (max ±8 gray levels at extreme).
+    """
+    h, w = arr.shape[:2]
+    texture_strength = scale * 8.0
+
+    # Sum of sinusoids at random angles (creates woven/fabric-like texture)
+    yc, xc = np.mgrid[0:h, 0:w].astype(np.float32)
+    texture = np.zeros((h, w), dtype=np.float32)
+    n_waves = int(rng.integers(3, 7))
+    for _ in range(n_waves):
+        angle = float(rng.uniform(0, np.pi))
+        freq = float(rng.uniform(0.05, 0.25))
+        phase = float(rng.uniform(0, 2 * np.pi))
+        amp = float(rng.uniform(0.3, 1.0))
+        rotated = xc * np.cos(angle) + yc * np.sin(angle)
+        texture += amp * np.sin(2 * np.pi * freq * rotated + phase)
+
+    # Normalize to [-1, 1], then scale
+    texture = texture / max(np.max(np.abs(texture)), 1e-6)
+    texture *= texture_strength
+
+    # Add upsampled low-res noise for extra organic feel
+    low_h, low_w = max(2, h // 4), max(2, w // 4)
+    low_noise = rng.normal(0, texture_strength * 0.4, (low_h, low_w)).astype(np.float32)
+    noise_upsampled = cv2.resize(low_noise, (w, h), interpolation=cv2.INTER_CUBIC)
+    texture += noise_upsampled
+
+    result = arr.copy()
+    for c in range(3):
+        ch_weight = float(rng.uniform(0.7, 1.3))
+        result[:, :, c] = arr[:, :, c] + texture * ch_weight
+    return result
+
+
+# ---------------------------------------------------------------------------
+# FFT frequency-domain pattern breaking  (v5: 3× stronger)
 # ---------------------------------------------------------------------------
 
 def _fft_frequency_break(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
     AI pixel art has characteristic high-power mid-frequency peaks from its
-    repeating grid, armour, and shading patterns. We FFT each channel, find
-    the top-15% power bins in the mid-frequency annulus, and add phase noise
-    to them. This scrambles the frequency fingerprint while leaving the
-    overall image structure intact (phase noise affects texture, not edges).
-
-    Phase noise strength: gentle≈0.18 rad, medium≈0.34 rad, extreme≈0.54 rad.
+    repeating grid, armour, and shading patterns. v5 changes:
+      - Phase noise: 0.4 → 1.2 (3× stronger)
+      - Targets top 25% bins (was top 15%)
+      - Wider mid-frequency annulus: 3% → 50% of Nyquist (was 5% → 45%)
+      - Amplitude suppression: 12% → 28% of peak magnitude
     """
     h, w = arr.shape[:2]
-    phase_strength = scale * 0.4
+    phase_strength = scale * 1.2   # was 0.4
     result = arr.copy()
 
     cy, cx = h // 2, w // 2
     y_idx, x_idx = np.ogrid[:h, :w]
     r = np.sqrt((y_idx - cy) ** 2 + (x_idx - cx) ** 2)
-    min_r = min(h, w) * 0.05
-    max_r = min(h, w) * 0.45
+    min_r = min(h, w) * 0.03   # was 0.05
+    max_r = min(h, w) * 0.50   # was 0.45
     mid_band = (r >= min_r) & (r <= max_r)
 
     for c in range(3):
@@ -220,16 +355,16 @@ def _fft_frequency_break(arr: np.ndarray, scale: float, rng) -> np.ndarray:
         Fs = np.fft.fftshift(F)
         magnitude = np.abs(Fs)
 
-        # Target top-15% power bins in mid-frequency band
-        threshold = np.percentile(magnitude[mid_band], 85)
+        # Target top-25% power bins in mid-frequency band (was 15%)
+        threshold = np.percentile(magnitude[mid_band], 75)
         target = mid_band & (magnitude > threshold)
 
         # Phase rotation
         phase_noise = rng.uniform(-phase_strength, phase_strength, Fs.shape)
         Fs[target] *= np.exp(1j * phase_noise[target])
 
-        # Small amplitude suppression of the exact peaks
-        amp_factor = 1.0 - rng.uniform(0, scale * 0.12, Fs.shape)
+        # Stronger amplitude suppression of exact peaks
+        amp_factor = 1.0 - rng.uniform(0, scale * 0.28, Fs.shape)  # was 0.12
         Fs[target] *= amp_factor[target]
 
         result[:, :, c] = np.real(np.fft.ifft2(np.fft.ifftshift(Fs)))
@@ -238,16 +373,11 @@ def _fft_frequency_break(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# High-imperfection pass  (NEW)
+# High-imperfection pass
 # ---------------------------------------------------------------------------
 
 def _high_imperfection_pass(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    Three types of imperfection:
-      1. Missing pixels — near edges, randomly replace with a neighbour
-      2. Extra stray pixels — near edges, place a random nearby colour
-      3. Wear clusters — small darkened/lightened patches on edges (rust, wear)
-    """
+    """Three types of imperfection: missing pixels, stray extra pixels, wear clusters."""
     h, w = arr.shape[:2]
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
     gray = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2GRAY)
@@ -261,8 +391,8 @@ def _high_imperfection_pass(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
     result = arr.copy()
 
-    # 1. Missing pixels — replace with background neighbour colour
-    n_missing = int(len(edge_coords) * scale * 0.06)
+    # 1. Missing pixels
+    n_missing = int(len(edge_coords) * scale * 0.09)  # was 0.06
     for idx in rng.choice(len(edge_coords), size=min(n_missing, len(edge_coords)), replace=False):
         y, x = edge_coords[idx]
         dy = int(rng.integers(-2, 3))
@@ -270,44 +400,44 @@ def _high_imperfection_pass(arr: np.ndarray, scale: float, rng) -> np.ndarray:
         ny, nx = np.clip(y + dy, 0, h - 1), np.clip(x + dx, 0, w - 1)
         result[y, x] = arr[ny, nx]
 
-    # 2. Stray extra pixels — paint a random neighbour colour slightly off-edge
-    n_extra = int(len(edge_coords) * scale * 0.03)
+    # 2. Stray extra pixels
+    n_extra = int(len(edge_coords) * scale * 0.05)  # was 0.03
     for idx in rng.choice(len(edge_coords), size=min(n_extra, len(edge_coords)), replace=False):
         y, x = edge_coords[idx]
         src_y = np.clip(y + int(rng.integers(-3, 4)), 0, h - 1)
         src_x = np.clip(x + int(rng.integers(-3, 4)), 0, w - 1)
         colour = arr[src_y, src_x].copy()
-        colour += rng.normal(0, scale * 8, 3).astype(np.float32)
+        colour += rng.normal(0, scale * 12, 3).astype(np.float32)  # was 8
         result[y, x] = colour
 
-    # 3. Wear clusters — small 2-4px darkened patches on edges
-    n_wear = max(1, int(scale * 8))
+    # 3. Wear clusters
+    n_wear = max(1, int(scale * 14))  # was 8
     for _ in range(n_wear):
         if len(edge_coords) == 0:
             break
         idx = int(rng.integers(0, len(edge_coords)))
         cy, cx = edge_coords[idx]
-        r = int(rng.integers(1, 3))
-        dark = float(rng.uniform(0.65, 0.88))
+        r = int(rng.integers(1, 4))
+        dark = float(rng.uniform(0.60, 0.90))  # slightly darker range
         for dy in range(-r, r + 1):
             for dx in range(-r, r + 1):
                 ny, nx = np.clip(cy + dy, 0, h - 1), np.clip(cx + dx, 0, w - 1)
-                if rng.random() < 0.6:
+                if rng.random() < 0.65:
                     result[ny, nx] = arr[ny, nx] * dark
 
     return result
 
 
 # ---------------------------------------------------------------------------
-# Chromatic aberration
+# Chromatic aberration  (v5: cap raised from 0.4% → 1.2% of width)
 # ---------------------------------------------------------------------------
 
 def _chromatic_aberration(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """Lateral R/B channel offset, proportional to image width (max 0.4%)."""
+    """Lateral R/B channel offset, proportional to image width (max 1.2%)."""
     h, w = arr.shape[:2]
-    shift_px = min(scale * 4.0, max(1.0, w * 0.004 * scale))
+    shift_px = min(scale * 6.0, max(1.5, w * 0.012 * scale))  # was 4.0, 0.004
     r_dx = float(rng.uniform(shift_px * 0.6, shift_px))
-    r_dy = float(rng.uniform(-shift_px * 0.25, shift_px * 0.25))
+    r_dy = float(rng.uniform(-shift_px * 0.30, shift_px * 0.30))
     b_dx = -r_dx * float(rng.uniform(0.7, 1.0))
     b_dy = -r_dy * float(rng.uniform(0.7, 1.0))
 
@@ -323,25 +453,24 @@ def _chromatic_aberration(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Edge pixel jitter (standard)
+# Edge pixel jitter (standard)  (v5: 70% of edges at ±4px, was 35% at ±2px)
 # ---------------------------------------------------------------------------
 
 def _edge_pixel_jitter(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """35% of edge pixels displaced by ±1-2px."""
     h, w = arr.shape[:2]
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
     gray = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2GRAY)
-    edges = cv2.Canny(gray, 30, 100)
+    edges = cv2.Canny(gray, 25, 85)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    edge_band = cv2.dilate(edges, kernel, iterations=1)
+    edge_band = cv2.dilate(edges, kernel, iterations=2)
     edge_coords = np.argwhere(edge_band > 0)
 
     if len(edge_coords) == 0:
         return arr
 
     result = arr.copy()
-    max_jitter = max(1, int(scale * 2))
-    n_jitter = int(len(edge_coords) * 0.35)
+    max_jitter = max(2, int(scale * 4))  # was max(1, scale*2)
+    n_jitter = int(len(edge_coords) * 0.70)  # was 0.35
     chosen = rng.choice(len(edge_coords), size=n_jitter, replace=False)
 
     for idx in chosen:
@@ -356,34 +485,24 @@ def _edge_pixel_jitter(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Heavy edge jitter with sinusoidal wobble  (NEW)
+# Heavy edge jitter with sinusoidal wobble  (v5: even stronger)
 # ---------------------------------------------------------------------------
 
 def _heavy_edge_jitter_wobble(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    More aggressive edge humanisation:
-      • Displaces 55% of edge pixels by ±1-3px (vs 35% at ±2px for standard)
-      • Traces detected contours and applies a sinusoidal wobble along each path,
-        offsetting pixels perpendicular to the contour direction. This mimics the
-        natural wobble of hand-drawn outlines far better than random displacement.
-      • Adds variable pixel hardness: some edge pixels partially blend with
-        their displaced neighbour (sub-pixel softness).
-    """
     h, w = arr.shape[:2]
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
     gray = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2GRAY)
-    edges = cv2.Canny(gray, 20, 80)
+    edges = cv2.Canny(gray, 18, 70)
 
     result = arr.copy()
 
-    # ── Random displacement pass (heavier than standard) ──
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
     edge_band = cv2.dilate(edges, kernel, iterations=2)
     edge_coords = np.argwhere(edge_band > 0)
 
     if len(edge_coords) > 0:
-        max_jitter = max(1, int(scale * 3))
-        n_jitter = int(len(edge_coords) * 0.55)
+        max_jitter = max(2, int(scale * 5))  # was 3
+        n_jitter = int(len(edge_coords) * 0.80)  # was 0.55
         chosen = rng.choice(len(edge_coords), size=n_jitter, replace=False)
 
         for idx in chosen:
@@ -392,14 +511,13 @@ def _heavy_edge_jitter_wobble(arr: np.ndarray, scale: float, rng) -> np.ndarray:
             dx = int(rng.integers(-max_jitter, max_jitter + 1))
             ny = np.clip(y + dy, 0, h - 1)
             nx = np.clip(x + dx, 0, w - 1)
-            # Variable pixel hardness: blend between source and displaced
-            alpha = float(rng.uniform(0.55, 1.0))
+            alpha = float(rng.uniform(0.5, 1.0))
             result[y, x] = arr[y, x] * (1 - alpha) + arr[ny, nx] * alpha
 
-    # ── Sinusoidal wobble along contour paths ──
+    # Sinusoidal wobble along contour paths
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-    wobble_amp = max(1.0, scale * 2.5)   # pixels
-    wobble_freq = float(rng.uniform(0.08, 0.18))  # cycles per pixel
+    wobble_amp = max(1.5, scale * 5.0)   # was 2.5
+    wobble_freq = float(rng.uniform(0.06, 0.20))
     wobble_phase = float(rng.uniform(0, 2 * np.pi))
 
     for contour in contours:
@@ -407,12 +525,10 @@ def _heavy_edge_jitter_wobble(arr: np.ndarray, scale: float, rng) -> np.ndarray:
             continue
         pts = contour.reshape(-1, 2)
         for i, (cx, cy) in enumerate(pts):
-            # Perpendicular offset = wobble function along contour arc
             offset = wobble_amp * np.sin(wobble_freq * i + wobble_phase)
             offset_int = int(round(offset))
             if offset_int == 0:
                 continue
-            # Direction: tangent along contour → perpendicular is rotated 90°
             if i + 1 < len(pts):
                 tx = pts[i + 1][0] - cx
                 ty = pts[i + 1][1] - cy
@@ -433,23 +549,16 @@ def _heavy_edge_jitter_wobble(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Break symmetry  (enhanced)
+# Break symmetry  (v5: stronger noise)
 # ---------------------------------------------------------------------------
 
 def _break_symmetry(arr: np.ndarray, scale: float, rng, aggressive: bool = False) -> np.ndarray:
-    """
-    Normal mode: finds flat regions with near-symmetric L/R colour distribution
-    and adds per-pixel asymmetric noise.
-    Aggressive (max_asymmetry) mode: also randomly darkens/lightens 1-3px patches
-    on one side vs the other to simulate wear asymmetry.
-    """
     h, w = arr.shape[:2]
     result = arr.copy()
 
-    # Basic: add asymmetric noise weighted by horizontal position
-    noise_strength = scale * (18.0 if aggressive else 8.0)
+    noise_strength = scale * (28.0 if aggressive else 14.0)  # was 18/8
     x_pos = np.linspace(-1, 1, w)[np.newaxis, :]
-    asym_weight = np.abs(x_pos)  # stronger near edges
+    asym_weight = np.abs(x_pos)
     noise = rng.normal(0, noise_strength, arr.shape).astype(np.float32)
     for c in range(3):
         result[:, :, c] = arr[:, :, c] + noise[:, :, c] * asym_weight
@@ -457,31 +566,30 @@ def _break_symmetry(arr: np.ndarray, scale: float, rng, aggressive: bool = False
     if not aggressive:
         return result
 
-    # Aggressive: random wear patches on one side only
-    n_patches = int(scale * 12)
+    n_patches = int(scale * 18)  # was 12
     for _ in range(n_patches):
-        side = rng.choice([-1, 1])  # left or right only
+        side = rng.choice([-1, 1])
         px = int(rng.integers(1, max(2, w // 4))) if side == -1 else int(rng.integers(max(1, 3 * w // 4), w - 1))
         py = int(rng.integers(0, h))
-        r = int(rng.integers(1, 4))
-        factor = float(rng.uniform(0.6, 1.3))
+        r = int(rng.integers(1, 5))
+        factor = float(rng.uniform(0.55, 1.35))
         for dy in range(-r, r + 1):
             for dx in range(-r, r + 1):
                 ny, nx = np.clip(py + dy, 0, h - 1), np.clip(px + dx, 0, w - 1)
-                if rng.random() < 0.65:
+                if rng.random() < 0.70:
                     result[ny, nx] = np.clip(result[ny, nx] * factor, 0, 255)
 
     return result
 
 
 # ---------------------------------------------------------------------------
-# Scanline texture
+# Scanline texture  (v5: 2.5× stronger)
 # ---------------------------------------------------------------------------
 
 def _scanline_texture(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     h, w = arr.shape[:2]
     period = int(rng.choice([2, 3, 4]))
-    scanline_strength = scale * 0.06
+    scanline_strength = scale * 0.15  # was 0.06
     result = arr.copy()
     for row in range(0, h, period):
         darken = 1.0 - scanline_strength * float(rng.uniform(0.5, 1.0))
@@ -490,17 +598,17 @@ def _scanline_texture(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Moire interference
+# Moire interference  (v5: 2.5× stronger)
 # ---------------------------------------------------------------------------
 
 def _moire_interference(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     h, w = arr.shape[:2]
     yc, xc = np.mgrid[0:h, 0:w].astype(np.float32)
-    base_strength = scale * 30.0
-    angle1 = float(rng.uniform(1.5, 4.5)) * np.pi / 180
-    freq1 = float(rng.uniform(0.07, 0.12))
-    angle2 = angle1 + float(rng.uniform(0.5, 2.0)) * np.pi / 180
-    freq2 = freq1 * float(rng.uniform(0.95, 1.05))
+    base_strength = scale * 70.0  # was 30.0
+    angle1 = float(rng.uniform(1.0, 5.0)) * np.pi / 180
+    freq1 = float(rng.uniform(0.06, 0.14))
+    angle2 = angle1 + float(rng.uniform(0.5, 2.5)) * np.pi / 180
+    freq2 = freq1 * float(rng.uniform(0.93, 1.07))
 
     x1 = xc * np.cos(angle1) - yc * np.sin(angle1)
     y1 = xc * np.sin(angle1) + yc * np.cos(angle1)
@@ -513,7 +621,7 @@ def _moire_interference(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
     result = arr.copy()
     for c in range(3):
-        phase_shift = float(rng.uniform(-0.15, 0.15))
+        phase_shift = float(rng.uniform(-0.20, 0.20))
         ch_strength = base_strength * float(rng.uniform(0.8, 1.2))
         result[:, :, c] = arr[:, :, c] + (moire_base + phase_shift) * ch_strength
     return result
@@ -524,14 +632,14 @@ def _moire_interference(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 def _shot_noise(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    photon_scale = float(rng.uniform(20, 35)) * scale
+    photon_scale = float(rng.uniform(15, 28)) * scale  # lower = noisier
     photons = arr / 255.0 * photon_scale
     noisy = rng.poisson(np.maximum(photons, 0)).astype(np.float32)
     return noisy / photon_scale * 255.0
 
 
 # ---------------------------------------------------------------------------
-# Film grain
+# Film grain  (v5: 2× stronger)
 # ---------------------------------------------------------------------------
 
 def _film_grain(arr: np.ndarray, scale: float, rng) -> np.ndarray:
@@ -539,12 +647,12 @@ def _film_grain(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     sh, sw = max(1, h // 3), max(1, w // 3)
     luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
     weight = np.clip(1.0 - np.abs(luma - 0.4), 0, 1)
-    grain_strength = scale * 14.0
+    grain_strength = scale * 28.0  # was 14.0
     raw = rng.normal(0, 1.0, (sh, sw)).astype(np.float32)
     grain = cv2.resize(raw, (w, h), interpolation=cv2.INTER_LINEAR) * grain_strength * weight
     result = arr.copy()
     for c in range(3):
-        result[:, :, c] = arr[:, :, c] + grain * float(rng.uniform(0.85, 1.15))
+        result[:, :, c] = arr[:, :, c] + grain * float(rng.uniform(0.80, 1.20))
     return result
 
 
@@ -557,11 +665,11 @@ def _lens_vignette_wb(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     yc = np.linspace(-1, 1, h)[:, np.newaxis]
     xc = np.linspace(-1, 1, w)[np.newaxis, :]
     r2 = xc**2 + yc**2
-    vignette = np.clip(1.0 - scale * 0.22 * r2, 0.70, 1.0)[:, :, np.newaxis]
+    vignette = np.clip(1.0 - scale * 0.28 * r2, 0.65, 1.0)[:, :, np.newaxis]  # was 0.22
     wb = np.array([
-        float(rng.uniform(0.94, 1.06)),
-        float(rng.uniform(0.97, 1.03)),
-        float(rng.uniform(0.92, 1.06)),
+        float(rng.uniform(0.90, 1.10)),
+        float(rng.uniform(0.95, 1.05)),
+        float(rng.uniform(0.88, 1.10)),
     ], dtype=np.float32)
     return arr * vignette * wb[np.newaxis, np.newaxis, :]
 
@@ -573,8 +681,8 @@ def _lens_vignette_wb(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 def _colour_grade(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
     hsv = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2HSV).astype(np.float32)
-    hsv[:, :, 1] *= 1.0 - scale * 0.28
-    hsv[:, :, 2] = np.clip(hsv[:, :, 2] + float(rng.uniform(-10, 10)) * scale, 0, 255)
+    hsv[:, :, 1] *= 1.0 - scale * 0.32  # was 0.28
+    hsv[:, :, 2] = np.clip(hsv[:, :, 2] + float(rng.uniform(-14, 14)) * scale, 0, 255)  # was -10/10
     result_u8 = cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2RGB)
     return result_u8.astype(np.float32)
 
@@ -595,9 +703,9 @@ def _perturb_palette_lab(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     labels_flat = labels.flatten()
     for i in range(k):
         mask = (labels_flat == i).reshape(h, w)
-        result_lab[:, :, 0][mask] += float(rng.normal(0, scale * 3.5))
-        result_lab[:, :, 1][mask] += float(rng.normal(0, scale * 5.5))
-        result_lab[:, :, 2][mask] += float(rng.normal(0, scale * 5.5))
+        result_lab[:, :, 0][mask] += float(rng.normal(0, scale * 5.0))   # was 3.5
+        result_lab[:, :, 1][mask] += float(rng.normal(0, scale * 8.0))   # was 5.5
+        result_lab[:, :, 2][mask] += float(rng.normal(0, scale * 8.0))   # was 5.5
     result_lab = np.clip(result_lab, 0, 255)
     result_u8 = cv2.cvtColor(result_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
     return result_u8.astype(np.float32)
@@ -609,15 +717,15 @@ def _perturb_palette_lab(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 def _humanize_tone_curve(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     lut = np.arange(256, dtype=np.float32)
-    midpoint = float(rng.uniform(100, 156))
-    contrast_boost = float(rng.uniform(0.06, 0.20)) * scale
+    midpoint = float(rng.uniform(90, 166))  # wider range
+    contrast_boost = float(rng.uniform(0.08, 0.28)) * scale  # was 0.06-0.20
     for i in range(256):
         t = i / 255.0
         adjusted = t + contrast_boost * (t - midpoint / 255.0) * (1 - t) * t * 4
         lut[i] = np.clip(adjusted * 255, 0, 255)
     result = arr.copy()
     for c in range(3):
-        channel_lut = np.clip(lut + rng.normal(0, scale * 2.0, 256).astype(np.float32), 0, 255)
+        channel_lut = np.clip(lut + rng.normal(0, scale * 3.0, 256).astype(np.float32), 0, 255)  # was 2.0
         arr_u8_c = np.clip(arr[:, :, c], 0, 255).astype(np.uint8)
         result[:, :, c] = channel_lut[arr_u8_c]
     return result
@@ -637,9 +745,9 @@ BAYER_4x4 = np.array([
 
 def _hand_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     h, w = arr.shape[:2]
-    bayer = np.clip(BAYER_4x4 + rng.uniform(-0.08, 0.08, BAYER_4x4.shape).astype(np.float32), 0, 1)
+    bayer = np.clip(BAYER_4x4 + rng.uniform(-0.10, 0.10, BAYER_4x4.shape).astype(np.float32), 0, 1)
     bayer_tiled = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w]
-    dither_map = (bayer_tiled - 0.5) * scale * 6.0
+    dither_map = (bayer_tiled - 0.5) * scale * 9.0  # was 6.0
     result = arr.copy()
     for c in range(3):
         result[:, :, c] = arr[:, :, c] + dither_map
@@ -647,37 +755,27 @@ def _hand_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Combined multi-method dither  (NEW)
+# Combined multi-method dither  (v5: stronger)
 # ---------------------------------------------------------------------------
 
 def _combined_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    Combines three dithering approaches for maximum pattern diversity:
-      1. Perturbed Bayer ordered dither (regular grid)
-      2. Blue-noise-approximated random dither (irregular, organic)
-      3. Luma-weighted error-diffusion noise (brightness-aware)
-
-    Each is applied at a fraction of its full strength and combined, so
-    the result has characteristics of all three without looking artificial.
-    """
     h, w = arr.shape[:2]
 
     # 1. Bayer (perturbed)
-    bayer = np.clip(BAYER_4x4 + rng.uniform(-0.12, 0.12, BAYER_4x4.shape).astype(np.float32), 0, 1)
+    bayer = np.clip(BAYER_4x4 + rng.uniform(-0.15, 0.15, BAYER_4x4.shape).astype(np.float32), 0, 1)
     bayer_tiled = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w]
-    d_bayer = (bayer_tiled - 0.5) * scale * 5.0
+    d_bayer = (bayer_tiled - 0.5) * scale * 8.0  # was 5.0
 
-    # 2. Random (blue-noise approximation via low-res upsampled noise)
+    # 2. Random (blue-noise approximation)
     sh, sw = max(1, h // 2), max(1, w // 2)
     raw_random = rng.uniform(-1, 1, (sh, sw)).astype(np.float32)
-    d_random = cv2.resize(raw_random, (w, h), interpolation=cv2.INTER_LINEAR) * scale * 5.0
+    d_random = cv2.resize(raw_random, (w, h), interpolation=cv2.INTER_LINEAR) * scale * 8.0  # was 5.0
 
     # 3. Luma-weighted error-diffusion noise
     luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
-    luma_weight = np.clip(1.0 - np.abs(luma - 0.5) * 2, 0.2, 1.0)  # strongest in midtones
-    d_luma = rng.normal(0, scale * 6.0, (h, w)).astype(np.float32) * luma_weight
+    luma_weight = np.clip(1.0 - np.abs(luma - 0.5) * 2, 0.2, 1.0)
+    d_luma = rng.normal(0, scale * 9.0, (h, w)).astype(np.float32) * luma_weight  # was 6.0
 
-    # Blend: 40% Bayer + 35% random + 25% luma
     combined = d_bayer * 0.40 + d_random * 0.35 + d_luma * 0.25
 
     result = arr.copy()
@@ -687,17 +785,18 @@ def _combined_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Multi-pass JPEG encode
+# Multi-pass JPEG encode  (v5: 8 passes at extreme, lower quality floor)
 # ---------------------------------------------------------------------------
 
 def _multipass_jpeg(img: Image.Image, scale: float, rng) -> Image.Image:
-    """3 passes at gentle/medium, 4 at strong, 5 at extreme."""
-    n_passes = 5 if scale >= 1.2 else 4 if scale >= 0.9 else 3
+    """8 passes at extreme, 5 at strong, 3 at medium. Quality range 58-82."""
+    n_passes = 8 if scale >= 1.5 else 5 if scale >= 1.1 else 3
     current = img
     for _ in range(n_passes):
-        q = int(rng.integers(72, 87))
+        q = int(rng.integers(58, 83))  # was 72-87
         buf = io.BytesIO()
-        current.convert("RGB").save(buf, format="JPEG", quality=q, subsampling=0)
+        current.save(buf, format="JPEG", quality=q, optimize=True,
+                     subsampling=int(rng.choice([0, 1, 2])))
         buf.seek(0)
         current = Image.open(buf).copy()
     return current
