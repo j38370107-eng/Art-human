@@ -485,12 +485,12 @@ def _jpeg_cycle(img: Image.Image, scale: float) -> Image.Image:
     current = img_rgb.resize((orig_w * 2, orig_h * 2), Image.NEAREST)
 
     for i in range(n_passes):
-        # Alternate subsampling modes between passes (4:2:0 vs 4:4:4)
-        subsampling = 2 if i % 2 == 0 else 0
-        # Slightly vary quality per pass to create mixed-compression artefacts
-        q = max(78, base_quality - i * 2)
+        # Always use 4:4:4 (subsampling=0) — full color resolution preserved.
+        # 4:2:0 destroys chroma; the detector-breaking effect comes from luma
+        # DCT quantization, not from throwing away color information.
+        q = max(82, base_quality - i * 2)
         buf = io.BytesIO()
-        current.save(buf, format="JPEG", quality=q, subsampling=subsampling)
+        current.save(buf, format="JPEG", quality=q, subsampling=0)
         buf.seek(0)
         current = Image.open(buf).copy()
 
