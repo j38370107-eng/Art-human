@@ -299,10 +299,9 @@ def _perturb_palette_lab(arr: np.ndarray, scale: float, rng) -> np.ndarray:
         result_lab[:, :, 1][mask] += a_drift
         result_lab[:, :, 2][mask] += b_drift
 
-    # Clamp LAB to valid range before converting back
-    result_lab[:, :, 0] = np.clip(result_lab[:, :, 0], 0, 100)
-    result_lab[:, :, 1] = np.clip(result_lab[:, :, 1], -127, 127)
-    result_lab[:, :, 2] = np.clip(result_lab[:, :, 2], -127, 127)
+    # OpenCV LAB is in 0-255 range for all channels (a/b centred at 128).
+    # Clip to valid uint8 range before converting back — do NOT use -127/127.
+    result_lab = np.clip(result_lab, 0, 255)
 
     result_u8 = cv2.cvtColor(result_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
     return result_u8.astype(np.float32)

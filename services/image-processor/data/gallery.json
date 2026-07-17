@@ -1,5 +1,35 @@
 [
   {
+    "id": "0cce9919-214c-4ca8-9ce0-a1ec5dc4d772",
+    "originalUrl": "/api/images/0cce9919-214c-4ca8-9ce0-a1ec5dc4d772_original.png",
+    "processedUrl": "/api/images/0cce9919-214c-4ca8-9ce0-a1ec5dc4d772_processed.png",
+    "createdAt": "2026-07-17T17:13:08.750424+00:00",
+    "filename": "IMG_1886_1784306725322.png",
+    "intensity": "strong",
+    "options": {
+      "jitterEdges": true,
+      "addImperfections": true,
+      "varyShrading": true,
+      "breakSymmetry": true,
+      "handDither": true
+    }
+  },
+  {
+    "id": "554e96b4-0470-4acf-bdbb-987ac0f3db23",
+    "originalUrl": "/api/images/554e96b4-0470-4acf-bdbb-987ac0f3db23_original.png",
+    "processedUrl": "/api/images/554e96b4-0470-4acf-bdbb-987ac0f3db23_processed.png",
+    "createdAt": "2026-07-17T17:11:34.125490+00:00",
+    "filename": "gen-fbad03d2-2f9a-4de8-945e-3c5dc6aa7532.png",
+    "intensity": "strong",
+    "options": {
+      "jitterEdges": true,
+      "addImperfections": true,
+      "varyShrading": true,
+      "breakSymmetry": true,
+      "handDither": true
+    }
+  },
+  {
     "id": "3626dde3-5e5d-444b-8cd3-8401e952f6f1",
     "originalUrl": "/api/images/3626dde3-5e5d-444b-8cd3-8401e952f6f1_original.png",
     "processedUrl": "/api/images/3626dde3-5e5d-444b-8cd3-8401e952f6f1_processed.png",
