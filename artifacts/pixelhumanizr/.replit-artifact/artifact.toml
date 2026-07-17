@@ -1,0 +1,27 @@
+kind = "web"
+previewPath = "/"
+title = "PixelHumanizr Pro"
+version = "1.0.0"
+id = "artifacts/pixelhumanizr"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 22446
+
+[services.development]
+run = "pnpm --filter @workspace/pixelhumanizr run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/pixelhumanizr", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/pixelhumanizr/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "22446"
+BASE_PATH = "/"

@@ -3,13 +3,17 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: PixelHumanizr Pro API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: humanizer
+    description: Pixel art humanization
+  - name: gallery
+    description: Processed image gallery
 paths:
   /healthz:
     get:
@@ -24,6 +28,70 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /humanize:
+    post:
+      operationId: humanizeImage
+      tags: [humanizer]
+      summary: Humanize a pixel art image
+      description: Applies the full AI-signature removal pipeline to a pixel art image
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/HumanizeInput"
+      responses:
+        "200":
+          description: Processed image result with gallery entry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GalleryItem"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /gallery:
+    get:
+      operationId: getGallery
+      tags: [gallery]
+      summary: Get all humanized images
+      description: Returns the gallery of all previously processed images, newest first
+      responses:
+        "200":
+          description: Gallery items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GalleryItem"
+
+  /gallery/{id}:
+    delete:
+      operationId: deleteGalleryItem
+      tags: [gallery]
+      summary: Delete a gallery item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Deleted successfully
+        "404":
+          description: Item not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +102,71 @@ components:
       required:
         - status
 
+    HumanizeInput:
+      type: object
+      required: [file]
+      properties:
+        file:
+          type: string
+          format: binary
+        intensity:
+          type: string
+          enum: [gentle, medium, strong]
+          default: medium
+        jitterEdges:
+          type: boolean
+          default: true
+        addImperfections:
+          type: boolean
+          default: true
+        varyShrading:
+          type: boolean
+          default: true
+        breakSymmetry:
+          type: boolean
+          default: true
+        handDither:
+          type: boolean
+          default: true
+
+    HumanizeOptions:
+      type: object
+      properties:
+        jitterEdges:
+          type: boolean
+        addImperfections:
+          type: boolean
+        varyShrading:
+          type: boolean
+        breakSymmetry:
+          type: boolean
+        handDither:
+          type: boolean
+
+    GalleryItem:
+      type: object
+      required: [id, originalUrl, processedUrl, createdAt, filename, intensity]
+      properties:
+        id:
+          type: string
+        originalUrl:
+          type: string
+        processedUrl:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        filename:
+          type: string
+        intensity:
+          type: string
+          enum: [gentle, medium, strong]
+        options:
+          $ref: "#/components/schemas/HumanizeOptions"
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string

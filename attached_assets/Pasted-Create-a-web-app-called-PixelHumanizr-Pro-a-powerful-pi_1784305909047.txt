@@ -1,0 +1,46 @@
+Create a web app called "PixelHumanizr Pro" – a powerful pixel art humanizer that turns AI-generated pixel art (like the dark knight example) into convincingly hand-made looking art that passes AI detectors.
+
+Tech stack:
+- Frontend: HTML + Tailwind CSS + vanilla JS (retro pixel dark theme)
+- Backend: Python + Flask
+- Libraries: Pillow, numpy, opencv-python, scikit-image
+
+Focus: Aggressively remove AI signatures while keeping crisp pixel style.
+
+Core Humanizer Pipeline (apply in this order):
+
+1. Metadata & hidden data stripping (EXIF, PNG tEXt chunks, AI tags)
+
+2. Pattern breaking:
+   - Detect and disrupt perfect grid alignment and repetitive pixel blocks
+   - Break unnatural symmetry in armor, clothing, weapons
+
+3. Edge & Pixel Replacement (most important for the knight example):
+   - Add subtle random jitter to edges and corners (1-2 pixel variation, mimicking hand-placed pixels)
+   - Introduce micro-imperfections: occasional missing pixels, extra pixels, slight wobbles on straight lines
+   - Vary edge anti-aliasing / hardness naturally
+
+4. Shading & Color Humanization:
+   - Add tiny per-pixel color temperature and brightness noise
+   - Break uniform gradients with hand-style dithering and subtle banding variations
+   - Slight local color shifts (e.g. armor metal has natural variation)
+
+5. Texture & Wear Simulation:
+   - Add very light, controlled noise/texture that looks like hand-drawn pixels
+   - Simulate natural wear/imperfections on armor, cloth, weapons
+
+6. Final passes:
+   - Multiple save/re-encode cycles with different PNG compression
+   - Optional slight global palette micro-adjustment
+
+UI Features:
+- Drag & drop upload (support the knight-style images)
+- Intensity: Gentle | Medium | Strong (default Medium)
+- Checkboxes: "Jitter Edges", "Add Imperfections", "Vary Shading", "Break Symmetry", "Hand Dither"
+- Before / After side-by-side with 200-400% zoom + pixel grid overlay
+- Pixel Editor: click to paint individual pixels, pencil, eraser, color picker, eyedropper
+- Save processed image + gallery of previous humanized assets
+
+Make the humanizer extremely effective on clean AI pixel sprites like the armored knight. Ensure output remains sharp, low-res pixel art but feels hand-crafted.
+
+Include requirements.txt and full file handling on Replit. Start building the project now.
