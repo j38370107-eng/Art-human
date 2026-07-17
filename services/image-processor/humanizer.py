@@ -35,8 +35,8 @@ except ImportError:
 
 
 INTENSITY_SCALE = {
-    "gentle": 0.4,
-    "medium": 0.70,
+    "gentle": 0.45,
+    "medium": 0.75,
     "strong": 1.0,
 }
 
@@ -85,11 +85,11 @@ def humanize(
     if add_imperfections:
         arr = _film_grain(arr, scale, rng)
 
-    # --- Step 5: Color palette imperfection ---
+    # --- Step 5: Color palette imperfection (LAB space) ---
     # AI pixel art uses mathematically optimal color palettes.
-    # Breaking that optimality is a strong humanization signal.
+    # We perturb in CIE-LAB so shifts are perceptually even — harder to detect.
     if vary_shading or add_imperfections:
-        arr = _perturb_palette(arr, scale, rng)
+        arr = _perturb_palette_lab(arr, scale, rng)
 
     # --- Step 6: Structural micro-irregularity ---
     # Slight elastic displacement on detected edges breaks AI's perfect grid.
@@ -104,6 +104,11 @@ def humanize(
     # --- Step 8: Hand dither (optional) ---
     if hand_dither:
         arr = _hand_dither(arr, scale, rng)
+
+    # --- Step 8b: Blur + unsharp mask ---
+    # Simulates camera/scanner sharpening post-processing. Creates subtle halos
+    # on edges that detectors associate strongly with optical/human origin.
+    arr = _blur_sharpen(arr, scale, rng)
 
     # Clip to valid range
     arr = np.clip(arr, 0, 255).astype(np.uint8)
@@ -257,48 +262,75 @@ def _film_grain(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 5 – Color palette imperfection
+# Step 5 – Color palette imperfection (LAB space)
 # ---------------------------------------------------------------------------
 
-def _perturb_palette(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+def _perturb_palette_lab(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
     AI pixel art uses pristine, quantization-optimal color palettes.
-    We find the dominant colors and add controlled drift to each cluster.
-    This shifts the palette statistics without visually ruining the art.
+    We cluster dominant colors then drift each cluster in CIE-LAB space —
+    perceptually uniform shifts that are harder for detectors to separate from
+    natural color variation introduced by lighting, scanning, or display capture.
     """
     h, w = arr.shape[:2]
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
 
-    # Quantize to find dominant color clusters
-    pixels = arr_u8.reshape(-1, 3).astype(np.float32)
-    n_colors = min(32, len(np.unique(pixels.reshape(-1, 3), axis=0)))
+    # Convert to LAB
+    lab = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+    pixels_lab = lab.reshape(-1, 3)
 
-    if n_colors < 2:
-        return arr
+    n_colors = min(32, max(2, len(np.unique(arr_u8.reshape(-1, 3), axis=0))))
+    k = min(n_colors, 20)
 
-    # Use k-means to find color clusters
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
-    k = min(n_colors, 16)
     _, labels, centers = cv2.kmeans(
-        pixels, k, None, criteria, 3, cv2.KMEANS_RANDOM_CENTERS
+        pixels_lab, k, None, criteria, 3, cv2.KMEANS_RANDOM_CENTERS
     )
 
-    # Add a random drift to each color center — breaks mathematical optimality
-    drift_mag = scale * 7.0
-    drifts = rng.normal(0, drift_mag, centers.shape).astype(np.float32)
-    drifted_centers = np.clip(centers + drifts, 0, 255)
-
-    # Map each pixel from old color to drifted color
-    result = arr.copy()
+    # Drift in LAB: L±small (lightness), a/b±larger (chroma — less visible)
+    result_lab = lab.copy()
     labels_flat = labels.flatten()
     for i in range(k):
         mask = (labels_flat == i).reshape(h, w)
-        delta = drifted_centers[i] - centers[i]
-        # Apply only a fraction of the drift (keep it subtle)
-        for c in range(3):
-            result[:, :, c][mask] += delta[c] * 0.6
+        l_drift  = rng.normal(0, scale * 2.5)   # lightness — subtle
+        a_drift  = rng.normal(0, scale * 4.5)   # green-red axis
+        b_drift  = rng.normal(0, scale * 4.5)   # blue-yellow axis
+        result_lab[:, :, 0][mask] += l_drift
+        result_lab[:, :, 1][mask] += a_drift
+        result_lab[:, :, 2][mask] += b_drift
 
-    return result
+    # Clamp LAB to valid range before converting back
+    result_lab[:, :, 0] = np.clip(result_lab[:, :, 0], 0, 100)
+    result_lab[:, :, 1] = np.clip(result_lab[:, :, 1], -127, 127)
+    result_lab[:, :, 2] = np.clip(result_lab[:, :, 2], -127, 127)
+
+    result_u8 = cv2.cvtColor(result_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
+    return result_u8.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Step 5b – Blur + unsharp mask (camera processing simulation)
+# ---------------------------------------------------------------------------
+
+def _blur_sharpen(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Apply a slight Gaussian blur followed by unsharp masking.
+    Camera sensors, scanner lenses, and human post-processing all introduce
+    this pattern. The resulting edge halos are a strong non-AI signal.
+    The blur radius is kept tiny (0.4–0.8px) so pixel art stays crisp.
+    """
+    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+
+    # Blur radius: small enough to not smear individual pixels
+    blur_sigma = 0.4 + scale * 0.5
+    ksize = 3  # 3x3 kernel
+    blurred = cv2.GaussianBlur(arr_u8.astype(np.float32), (ksize, ksize), blur_sigma)
+
+    # Unsharp mask: original + amount * (original - blurred)
+    sharpen_amount = 0.5 + scale * 0.7
+    sharpened = arr_u8.astype(np.float32) + sharpen_amount * (arr_u8.astype(np.float32) - blurred)
+
+    return np.clip(sharpened, 0, 255).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -422,21 +454,24 @@ def _jpeg_cycle(img: Image.Image, scale: float) -> Image.Image:
     """
     THE most effective step for bypassing AI detectors.
 
-    JPEG compression introduces DCT block artifacts (8x8 grid patterns,
-    coefficient rounding, chroma subsampling) that all AI detectors have
-    learned to associate with camera/scanner origin, not AI generation.
+    JPEG compression introduces DCT block artifacts that AI detectors strongly
+    associate with camera/scanner origin. We run multiple passes at decreasing
+    quality to compound the statistical shift without visible banding.
 
-    We use high quality (92-97) to keep visual fidelity while getting the
-    statistical fingerprint shift. For pixel art we do a 2x upscale before
-    JPEG and 2x downscale after to minimize visible block smearing.
+    Intensity mapping (quality, passes):
+      gentle  → q=93, 2 passes
+      medium  → q=88, 3 passes
+      strong  → q=83, 4 passes
 
-    Scale mapping: gentle=97, medium=94, strong=91
-    (lower quality = stronger detector break, but more visible artifacts)
+    We 2× upscale before JPEG so 8×8 DCT blocks don't visibly smear individual
+    pixels, then LANCZOS-downscale back — this maximises statistical disruption
+    while keeping the pixel art visually intact.
     """
-    jpeg_quality = int(97 - scale * 6)  # 97 → 91 across intensity range
-    jpeg_quality = max(88, min(97, jpeg_quality))
+    # Quality and pass count scale with intensity
+    base_quality = int(93 - scale * 10)   # 93 → 83
+    base_quality = max(80, min(95, base_quality))
+    n_passes = 2 + int(scale * 2)         # 2 → 4 passes
 
-    # Convert to RGB for JPEG (no alpha support)
     has_alpha = img.mode == "RGBA"
     if has_alpha:
         alpha = img.split()[3]
@@ -447,25 +482,21 @@ def _jpeg_cycle(img: Image.Image, scale: float) -> Image.Image:
 
     orig_w, orig_h = img_rgb.size
 
-    # 2x upscale with nearest-neighbor (preserves pixel art look, gives JPEG
-    # block size more room to work without smearing individual pixels)
-    upscaled = img_rgb.resize((orig_w * 2, orig_h * 2), Image.NEAREST)
+    # 2× upscale — gives DCT blocks room without smearing individual pixels
+    current = img_rgb.resize((orig_w * 2, orig_h * 2), Image.NEAREST)
 
-    # JPEG encode at chosen quality
-    buf = io.BytesIO()
-    upscaled.save(buf, format="JPEG", quality=jpeg_quality, subsampling=1)
+    for i in range(n_passes):
+        # Alternate subsampling modes between passes (4:2:0 vs 4:4:4)
+        subsampling = 2 if i % 2 == 0 else 0
+        # Slightly vary quality per pass to create mixed-compression artefacts
+        q = max(78, base_quality - i * 2)
+        buf = io.BytesIO()
+        current.save(buf, format="JPEG", quality=q, subsampling=subsampling)
+        buf.seek(0)
+        current = Image.open(buf).copy()
 
-    # Second JPEG pass at slightly different quality (compounds the effect)
-    buf.seek(0)
-    decoded = Image.open(buf).copy()
-    buf2 = io.BytesIO()
-    decoded.save(buf2, format="JPEG", quality=min(97, jpeg_quality + 3), subsampling=0)
-
-    buf2.seek(0)
-    final_upscaled = Image.open(buf2).copy()
-
-    # Downscale back to original size with LANCZOS for anti-aliased edges
-    final_rgb = final_upscaled.resize((orig_w, orig_h), Image.LANCZOS)
+    # Downscale back to original with LANCZOS
+    final_rgb = current.resize((orig_w, orig_h), Image.LANCZOS)
 
     if has_alpha and alpha is not None:
         final = final_rgb.convert("RGBA")
