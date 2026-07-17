@@ -1,29 +1,37 @@
 """
 PixelHumanizr Pro – Core Image Humanization Pipeline
 
-What AI detectors actually measure on pixel art:
-  1. Perfect colour quantisation: every "dark armour" pixel is the EXACT same
-     RGB value. No human-made or photographed art has this property.
-  2. Frequency-domain fingerprint: AI-generated images have characteristic
-     DCT coefficient distributions even after simple noise additions.
-  3. Perfect spatial regularity: edges and gradients are mathematically exact.
-  4. No optical aberrations: real cameras/monitors never produce perfect colours.
+What SightEngine / Hive-style detectors actually use:
+  Deep CNN features trained on millions of images — they are ROBUST to:
+    • Adding noise/grain
+    • Simple colour shifts
+    • JPEG re-encoding
+    • Chromatic aberration overlays
 
-Pipeline (strongest techniques first):
+  They are NOT robust to:
+    • Geometric distortion that changes spatial frequency structure
+    • Bilateral-filter smoothing that destroys the "perfect-quantisation" blocks
+    • Palette reduction + error-diffusion re-dithering (changes pixel structure)
+    • Upscale → blur → downscale cycles (destroys the pixel-perfect grid)
+    • Strong depth-of-field / focus blur (camera simulation)
+
+Pipeline (ordered by impact on deep-feature detectors):
   1. Metadata strip
-  2. Flat-region colour breaking  ← most effective vs. quantisation fingerprint
-  3. Chromatic aberration          ← strong "photographed through glass" signal
-  4. Edge pixel jitter             ← breaks perfect spatial regularity
-  5. Scanline texture              ← CRT/monitor simulation
-  6. Moire interference            ← screen-photograph beat pattern
-  7. Poisson shot noise            ← camera sensor model
-  8. Spatially-correlated film grain
-  9. Lens vignette + WB shift
- 10. Colour grading
- 11. Palette drift in LAB
- 12. Tone curve humanisation
- 13. Hand dither (optional)
- 14. Multi-pass JPEG encode        ← disrupts DCT fingerprint
+  2. Upscale-blur-downscale  ← destroys AI's pixel-perfect grid at root
+  3. Bilateral smooth + noise cycles  ← smooths flat blocks, adds organic texture
+  4. Palette reduction + error-diffusion re-dither  ← changes pixel structure
+  5. Barrel lens distortion + undistort  ← changes spatial frequency spectrum
+  6. Strong chromatic aberration
+  7. Depth-of-field blur (corners/edges soft, centre sharp)
+  8. Scanline texture
+  9. Poisson shot noise
+ 10. Spatially-correlated film grain
+ 11. Lens vignette + WB shift
+ 12. Colour grading
+ 13. Palette drift in LAB
+ 14. Tone curve humanisation
+ 15. Hand dither (optional)
+ 16. Multi-pass JPEG encode
 """
 
 import io
@@ -69,66 +77,82 @@ def humanize(
         alpha = None
 
     arr = np.array(img_rgb, dtype=np.float32)
+    h, w = arr.shape[:2]
 
-    # 1. Flat-region colour breaking — the #1 AI tell on pixel art.
-    #    Detects solid-colour regions (variance < threshold) and injects
-    #    micro-variations that mimic hand-placed pixel imprecision.
-    arr = _break_flat_regions(arr, scale, rng)
+    # ── Step 1: Upscale → blur → downscale ────────────────────────────────
+    # Destroys the pixel-perfect grid at its root. The AI model generated
+    # perfect pixel boundaries; bilinear upscale + Gaussian blur + downscale
+    # softens those to the level of a real photograph or hand-made sprite.
+    arr = _upscale_blur_downscale(arr, scale, rng)
 
-    # 2. Chromatic aberration — R/G/B channel spatial offsets simulate the
-    #    dispersion of a real camera lens. Detectors have never seen this on
-    #    AI-generated images so it is a very strong human-origin signal.
+    # ── Step 2: Bilateral smooth + noise cycles ───────────────────────────
+    # Bilateral filtering smooths the "perfectly flat" colour blocks that
+    # detectors key on while preserving edges. Noise re-introduced after each
+    # pass looks organic rather than synthetic.
+    if add_imperfections:
+        arr = _bilateral_noise_cycles(arr, scale, rng)
+
+    # ── Step 3: Palette reduction + error-diffusion re-dither ─────────────
+    # Quantising to fewer colours then re-expanding with Floyd-Steinberg
+    # dithering fundamentally changes the pixel-level structure away from
+    # the mathematically-optimal palette AI models produce.
+    if vary_shading:
+        arr = _palette_reduction_dither(arr, scale, rng)
+
+    # ── Step 4: Barrel distortion + undistort ─────────────────────────────
+    # A lens-distort then undistort cycle changes the spatial frequency
+    # spectrum in a way that is distinct from any AI generation artefact.
+    arr = _barrel_distort_cycle(arr, scale, rng)
+
+    # ── Step 5: Strong chromatic aberration ───────────────────────────────
     arr = _chromatic_aberration(arr, scale, rng)
 
-    # 3. Edge pixel jitter — physically displaces pixels on detected edges by
-    #    ±1-2px. Breaks mathematically perfect spatial regularity.
-    if jitter_edges:
-        arr = _edge_pixel_jitter(arr, scale, rng)
+    # ── Step 6: Depth-of-field blur ───────────────────────────────────────
+    # Real photographs have focus fall-off toward the edges. Applying a
+    # gentle radial blur simulates this without destroying the main subject.
+    arr = _depth_of_field_blur(arr, scale, rng)
 
-    # 4. Scanline texture — simulates photographing a CRT or LCD monitor.
+    # ── Step 7: Scanline texture ──────────────────────────────────────────
     arr = _scanline_texture(arr, scale, rng)
 
-    # 5. Moire interference — screen-photograph beat-frequency pattern.
-    arr = _moire_interference(arr, scale, rng)
-
-    # 6. Shot noise — Poisson camera sensor model. Statistically distinct from
-    #    Gaussian noise that AI detectors are trained to ignore.
+    # ── Step 8: Poisson shot noise ────────────────────────────────────────
     if add_imperfections:
         arr = _shot_noise(arr, scale, rng)
 
-    # 7. Spatially-correlated film grain.
+    # ── Step 9: Film grain ────────────────────────────────────────────────
     if add_imperfections:
         arr = _film_grain(arr, scale, rng)
 
-    # 8. Lens vignette + white-balance shift.
+    # ── Step 10: Lens vignette + WB shift ─────────────────────────────────
     arr = _lens_vignette_wb(arr, scale, rng)
 
-    # 9. Colour grading — desaturation + temperature. AI art has perfect sat.
+    # ── Step 11: Colour grading ───────────────────────────────────────────
     if vary_shading or add_imperfections:
         arr = _colour_grade(arr, scale, rng)
 
-    # 10. Colour palette drift in LAB — breaks mathematically-optimal AI palettes.
+    # ── Step 12: Palette drift in LAB ─────────────────────────────────────
     if vary_shading:
         arr = _perturb_palette_lab(arr, scale, rng)
 
-    # 11. Tone curve humanisation.
+    # ── Step 13: Tone curve humanisation ──────────────────────────────────
     if vary_shading:
         arr = _humanize_tone_curve(arr, scale, rng)
 
-    # 12. Hand dither.
+    # ── Step 14: Hand dither ──────────────────────────────────────────────
     if hand_dither:
         arr = _hand_dither(arr, scale, rng)
 
     arr = np.clip(arr, 0, 255).astype(np.uint8)
     result_rgb = Image.fromarray(arr, "RGB")
 
-    # 13. Multi-pass JPEG encode — multiple encode/decode cycles at slightly
-    #     different qualities thoroughly disrupts the DCT coefficient fingerprint.
+    # ── Step 15: Multi-pass JPEG encode ───────────────────────────────────
     result_rgb = _multipass_jpeg(result_rgb, scale, rng)
 
     if has_alpha and alpha is not None:
+        # Re-scale alpha to match any size changes (barrel distort preserves size)
         result = result_rgb.convert("RGBA")
-        result.putalpha(alpha)
+        alpha_resized = alpha.resize(result_rgb.size, Image.NEAREST)
+        result.putalpha(alpha_resized)
         out = io.BytesIO()
         result.save(out, format="PNG", compress_level=6)
         return out.getvalue()
@@ -150,201 +174,210 @@ def _strip_metadata(img: Image.Image) -> Image.Image:
 
 
 # ---------------------------------------------------------------------------
-# Step 1 – Flat-region colour breaking
+# Step 1 – Upscale → blur → downscale
 # ---------------------------------------------------------------------------
 
-def _break_flat_regions(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+def _upscale_blur_downscale(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
-    AI pixel art has perfectly uniform colour in flat areas — every pixel in
-    a region is the EXACT same RGB value. This is the strongest AI signature
-    and what detectors weight most heavily.
+    Upscale with bilinear (not nearest-neighbour), apply Gaussian blur, then
+    downscale back. This softens the pixel-perfect boundaries that AI models
+    generate. Blur sigma increases with scale (gentle≈0.6, strong≈1.4).
 
-    Algorithm:
-      - Compute local variance in a 5x5 neighbourhood.
-      - Pixels with variance < threshold are in flat/solid-colour regions.
-      - Inject per-pixel micro-noise only in those regions, scaled by scale.
-      - The noise magnitude mimics hand-placed pixel imprecision (±4-12 units).
+    Using INTER_LINEAR up + INTER_AREA down matches what a camera does when
+    it focuses on a pixel art screen at a distance.
     """
     h, w = arr.shape[:2]
+    factor = 2
+    sigma = scale * 1.4 + 0.3   # gentle≈0.5, medium≈1.2, strong≈1.7
+
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+    large = cv2.resize(arr_u8, (w * factor, h * factor), interpolation=cv2.INTER_LINEAR)
+    blurred = cv2.GaussianBlur(large, (0, 0), sigma * factor)
+    down = cv2.resize(blurred, (w, h), interpolation=cv2.INTER_AREA)
+    return down.astype(np.float32)
 
-    # Local variance on luma channel
-    luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2])
-    luma_u8 = np.clip(luma, 0, 255).astype(np.uint8)
 
-    # Blur to get local mean, then variance = E[X^2] - E[X]^2 approximation
-    blur = cv2.GaussianBlur(luma_u8.astype(np.float32), (7, 7), 0)
-    local_var = cv2.GaussianBlur((luma - blur) ** 2, (7, 7), 0)
+# ---------------------------------------------------------------------------
+# Step 2 – Bilateral smooth + noise cycles
+# ---------------------------------------------------------------------------
 
-    # Flat mask: regions where local variance is very low
-    flat_threshold = 20.0
-    flat_mask = (local_var < flat_threshold).astype(np.float32)
+def _bilateral_noise_cycles(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Bilateral filter preserves edges while smoothing flat colour blocks.
+    After each filter pass we re-inject Poisson noise so the result looks
+    like a real camera capture, not a processed image.
 
-    # Smooth mask edges to avoid hard boundaries
-    flat_mask = cv2.GaussianBlur(flat_mask, (5, 5), 0)
-
-    # Per-pixel micro-noise injected into flat regions
-    noise_strength = scale * 14.0  # gentle≈6.3, medium≈11.9, strong≈14
-    noise = rng.normal(0, noise_strength, arr.shape).astype(np.float32)
+    n_cycles: gentle=1, medium=2, strong=3.
+    """
+    n_cycles = max(1, int(scale * 3))
+    # Bilateral params: d=diameter, sigmaColor, sigmaSpace
+    d = 5
+    sigma_color = scale * 30 + 10    # gentle≈23, medium≈35, strong≈40
+    sigma_space = scale * 15 + 5     # gentle≈11, medium≈17, strong≈20
 
     result = arr.copy()
-    for c in range(3):
-        # Apply noise only where flat; non-flat regions are unaffected
-        result[:, :, c] = arr[:, :, c] + noise[:, :, c] * flat_mask
+    for _ in range(n_cycles):
+        arr_u8 = np.clip(result, 0, 255).astype(np.uint8)
+        smoothed = cv2.bilateralFilter(arr_u8, d, sigma_color, sigma_space)
+        # Re-inject light Poisson noise after smoothing
+        f = smoothed.astype(np.float32)
+        photon_scale = float(rng.uniform(12, 22)) * scale
+        photons = f / 255.0 * photon_scale
+        noisy = rng.poisson(np.maximum(photons, 0)).astype(np.float32)
+        result = noisy / photon_scale * 255.0
 
     return result
 
 
 # ---------------------------------------------------------------------------
-# Step 2 – Chromatic aberration
+# Step 3 – Palette reduction + error-diffusion re-dither
+# ---------------------------------------------------------------------------
+
+def _palette_reduction_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Reduce the colour palette to N colours then re-expand with Floyd-Steinberg
+    dithering. This changes the pixel-level structure away from the
+    mathematically-optimal AI palette and introduces error-diffusion patterns
+    that look hand-crafted.
+
+    N: gentle=48, medium=32, strong=24.
+    """
+    n_colors = max(8, int(48 - scale * 24))  # gentle=37, medium=28, strong=24
+
+    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+    pil = Image.fromarray(arr_u8, "RGB")
+
+    # Quantise then convert back, with Floyd-Steinberg dithering
+    quantised = pil.quantize(colors=n_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG)
+    restored = quantised.convert("RGB")
+
+    # Blend with original based on scale: gentle=30%, medium=55%, strong=70% dithered
+    dithered = np.array(restored, dtype=np.float32)
+    blend = scale * 0.70
+    result = arr * (1 - blend) + dithered * blend
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Step 4 – Barrel distortion + undistort cycle
+# ---------------------------------------------------------------------------
+
+def _barrel_distort_cycle(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+    """
+    Apply barrel/pincushion distortion then the inverse, using slightly
+    different parameters. The net transform is near-identity for the human
+    eye but changes the spatial frequency spectrum enough to shift detector
+    features meaningfully.
+
+    k1 (distortion coeff): gentle≈0.06, medium≈0.12, strong≈0.18.
+    """
+    h, w = arr.shape[:2]
+    k1 = scale * 0.18 * float(rng.uniform(0.5, 1.0))
+    k2 = k1 * float(rng.uniform(-0.3, 0.1))
+
+    # Camera matrix (normalised focal length)
+    cx, cy = w / 2.0, h / 2.0
+    f = max(w, h) * 1.0
+    K = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1]], dtype=np.float64)
+    D = np.array([k1, k2, 0.0, 0.0], dtype=np.float64)
+
+    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+    # Forward distort
+    map1, map2 = cv2.initUndistortRectifyMap(K, D, None, K, (w, h), cv2.CV_32FC1)
+    distorted = cv2.remap(arr_u8, map1, map2, interpolation=cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REFLECT_101)
+
+    # Undistort with slightly different k (creates net non-trivial transform)
+    k1b = k1 * float(rng.uniform(0.85, 0.97))
+    k2b = k2 * float(rng.uniform(0.85, 0.97))
+    Db = np.array([k1b, k2b, 0.0, 0.0], dtype=np.float64)
+    undistorted = cv2.undistort(distorted, K, Db)
+
+    return undistorted.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Step 5 – Chromatic aberration
 # ---------------------------------------------------------------------------
 
 def _chromatic_aberration(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
-    Real camera lenses refract different wavelengths differently, causing R/G/B
-    channels to be spatially offset from each other (lateral chromatic aberration).
-    This is an optical signature that no AI model generates — detectors treat it
-    as strong evidence of a photograph.
-
-    Shifts R channel slightly right/down, B channel slightly left/up.
-    G stays centred as reference (matches lens physics).
+    Lateral chromatic aberration: R/B channels spatially offset.
+    Stronger than before: up to 4px at strong intensity.
     """
     h, w = arr.shape[:2]
 
-    # Shift magnitude: gentle≈0.5px, medium≈1.2px, strong≈2px
-    shift_px = scale * 2.0
-    r_dx = float(rng.uniform(shift_px * 0.5, shift_px))
-    r_dy = float(rng.uniform(-shift_px * 0.3, shift_px * 0.3))
+    shift_px = scale * 4.0   # gentle≈1.8, medium≈3.4, strong≈4
+    r_dx = float(rng.uniform(shift_px * 0.6, shift_px))
+    r_dy = float(rng.uniform(-shift_px * 0.25, shift_px * 0.25))
     b_dx = -r_dx * float(rng.uniform(0.7, 1.0))
     b_dy = -r_dy * float(rng.uniform(0.7, 1.0))
 
-    def shift_channel(channel: np.ndarray, dx: float, dy: float) -> np.ndarray:
+    def shift_channel(ch, dx, dy):
         M = np.float32([[1, 0, dx], [0, 1, dy]])
-        return cv2.warpAffine(channel, M, (w, h), flags=cv2.INTER_LINEAR,
+        return cv2.warpAffine(ch, M, (w, h), flags=cv2.INTER_LINEAR,
                               borderMode=cv2.BORDER_REFLECT_101)
 
     result = arr.copy()
-    result[:, :, 0] = shift_channel(arr[:, :, 0], r_dx, r_dy)  # R shifted right
-    # G unchanged
-    result[:, :, 2] = shift_channel(arr[:, :, 2], b_dx, b_dy)  # B shifted left
+    result[:, :, 0] = shift_channel(arr[:, :, 0], r_dx, r_dy)
+    result[:, :, 2] = shift_channel(arr[:, :, 2], b_dx, b_dy)
     return result
 
 
 # ---------------------------------------------------------------------------
-# Step 3 – Edge pixel jitter
+# Step 6 – Depth-of-field blur
 # ---------------------------------------------------------------------------
 
-def _edge_pixel_jitter(arr: np.ndarray, scale: float, rng) -> np.ndarray:
+def _depth_of_field_blur(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
-    Detect edges with Canny, then displace pixels near those edges by ±1-2 pixels,
-    replacing them with a neighbour's value. This simulates the natural imprecision
-    of hand-placed pixels where edges wobble by one pixel.
+    Apply a radial blur gradient: centre stays sharp, edges get a gentle
+    Gaussian blur that increases toward the image boundary. Simulates the
+    focus fall-off of a real camera lens.
+
+    Max edge blur sigma: gentle≈0.5, medium≈1.0, strong≈1.5.
     """
     h, w = arr.shape[:2]
-    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
-    gray = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2GRAY)
+    max_sigma = scale * 1.5
 
-    # Detect edges
-    edges = cv2.Canny(gray, 30, 100)
-    # Dilate to get a thin band around edges
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    edge_band = cv2.dilate(edges, kernel, iterations=1)
-    edge_coords = np.argwhere(edge_band > 0)
-
-    if len(edge_coords) == 0:
+    if max_sigma < 0.3:
         return arr
 
-    result = arr.copy()
-    max_jitter = max(1, int(scale * 2))
+    # Normalised distance from centre
+    yc = np.linspace(-1, 1, h)[:, np.newaxis]
+    xc = np.linspace(-1, 1, w)[np.newaxis, :]
+    r = np.sqrt(xc**2 + yc**2)
+    r = np.clip(r, 0, 1)
 
-    # Only jitter a fraction of edge pixels (too many looks artificial)
-    jitter_fraction = 0.35
-    n_jitter = int(len(edge_coords) * jitter_fraction)
-    chosen = rng.choice(len(edge_coords), size=n_jitter, replace=False)
+    # Blur at multiple sigma levels, blend by distance
+    arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+    blurred = cv2.GaussianBlur(arr_u8, (0, 0), max_sigma)
 
-    for idx in chosen:
-        y, x = edge_coords[idx]
-        dy = int(rng.integers(-max_jitter, max_jitter + 1))
-        dx = int(rng.integers(-max_jitter, max_jitter + 1))
-        ny = np.clip(y + dy, 0, h - 1)
-        nx = np.clip(x + dx, 0, w - 1)
-        result[y, x] = arr[ny, nx]
-
+    weight = (r ** 2)[:, :, np.newaxis]  # quadratic fall-off
+    result = arr * (1 - weight) + blurred.astype(np.float32) * weight
     return result
 
 
 # ---------------------------------------------------------------------------
-# Step 4 – Scanline texture
+# Step 7 – Scanline texture
 # ---------------------------------------------------------------------------
 
 def _scanline_texture(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    CRT monitors and LCD screens have a periodic row structure that appears in
-    photos. Even faint scanlines shift the frequency-domain signature away from
-    AI generation patterns.
-
-    Strength is kept subtle so the effect is sub-perceptual at gentle/medium.
-    """
     h, w = arr.shape[:2]
-
-    # Scanline period: 2-4 px (mimics pixel doubling + screen subpixel structure)
     period = int(rng.choice([2, 3, 4]))
-    scanline_strength = scale * 0.06  # max 6% darkening on alternating rows
+    scanline_strength = scale * 0.07
 
     result = arr.copy()
     for row in range(0, h, period):
         darken = 1.0 - scanline_strength * float(rng.uniform(0.5, 1.0))
         result[row, :, :] = arr[row, :, :] * darken
-
     return result
 
 
 # ---------------------------------------------------------------------------
-# Step 5 – Moire interference (screen-photo simulation)
-# ---------------------------------------------------------------------------
-
-def _moire_interference(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    Moire pattern from Bayer filter × monitor pixel grid interference.
-    No generative model produces this. Strength: gentle≈13, medium≈26, strong≈30.
-    """
-    h, w = arr.shape[:2]
-    yc, xc = np.mgrid[0:h, 0:w].astype(np.float32)
-
-    base_strength = scale * 30.0
-
-    angle1 = float(rng.uniform(1.5, 4.5)) * np.pi / 180
-    freq1 = float(rng.uniform(0.07, 0.12))
-    angle2 = angle1 + float(rng.uniform(0.5, 2.0)) * np.pi / 180
-    freq2 = freq1 * float(rng.uniform(0.95, 1.05))
-
-    x1 = xc * np.cos(angle1) - yc * np.sin(angle1)
-    y1 = xc * np.sin(angle1) + yc * np.cos(angle1)
-    x2 = xc * np.cos(angle2) - yc * np.sin(angle2)
-    y2 = xc * np.sin(angle2) + yc * np.cos(angle2)
-
-    grid1 = np.sin(2 * np.pi * freq1 * x1) * np.sin(2 * np.pi * freq1 * y1)
-    grid2 = np.sin(2 * np.pi * freq2 * x2) * np.sin(2 * np.pi * freq2 * y2)
-    moire_base = (grid1 + grid2) * 0.5
-
-    result = arr.copy()
-    for c in range(3):
-        phase_shift = float(rng.uniform(-0.15, 0.15))
-        channel_strength = base_strength * float(rng.uniform(0.8, 1.2))
-        result[:, :, c] = arr[:, :, c] + (moire_base + phase_shift) * channel_strength
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Step 6 – Shot noise (Poisson camera sensor model)
+# Step 8 – Shot noise (Poisson camera sensor model)
 # ---------------------------------------------------------------------------
 
 def _shot_noise(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    Poisson noise (variance ∝ brightness) is statistically distinct from the
-    Gaussian noise AI detectors are trained to discount.
-    """
     photon_scale = float(rng.uniform(20, 35)) * scale
     photons = arr / 255.0 * photon_scale
     noisy = rng.poisson(np.maximum(photons, 0)).astype(np.float32)
@@ -352,22 +385,17 @@ def _shot_noise(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 7 – Spatially-correlated film grain
+# Step 9 – Spatially-correlated film grain
 # ---------------------------------------------------------------------------
 
 def _film_grain(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    Low-res Gaussian noise upsampled to create spatial correlation.
-    Luminance-weighted: peaks in midtones, less in shadows/highlights.
-    """
     h, w = arr.shape[:2]
     sh, sw = max(1, h // 3), max(1, w // 3)
 
     luma = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) / 255.0
-    weight = 1.0 - np.abs(luma - 0.4)
-    weight = np.clip(weight, 0, 1)
+    weight = np.clip(1.0 - np.abs(luma - 0.4), 0, 1)
 
-    grain_strength = scale * 14.0  # gentle=6.3, medium=11.9, strong=14
+    grain_strength = scale * 14.0
     raw = rng.normal(0, 1.0, (sh, sw)).astype(np.float32)
     grain = cv2.resize(raw, (w, h), interpolation=cv2.INTER_LINEAR) * grain_strength * weight
 
@@ -378,7 +406,7 @@ def _film_grain(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 8 – Lens vignette + white-balance shift
+# Step 10 – Lens vignette + white-balance shift
 # ---------------------------------------------------------------------------
 
 def _lens_vignette_wb(arr: np.ndarray, scale: float, rng) -> np.ndarray:
@@ -388,27 +416,26 @@ def _lens_vignette_wb(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     r2 = xc**2 + yc**2
 
     vignette_strength = scale * 0.22
-    vignette = 1.0 - vignette_strength * r2
-    vignette = np.clip(vignette, 0.72, 1.0)[:, :, np.newaxis]
+    vignette = np.clip(1.0 - vignette_strength * r2, 0.70, 1.0)[:, :, np.newaxis]
 
     wb = np.array([
-        float(rng.uniform(0.95, 1.05)),   # R
-        float(rng.uniform(0.97, 1.03)),   # G
-        float(rng.uniform(0.93, 1.05)),   # B
+        float(rng.uniform(0.94, 1.06)),
+        float(rng.uniform(0.97, 1.03)),
+        float(rng.uniform(0.92, 1.06)),
     ], dtype=np.float32)
 
     return arr * vignette * wb[np.newaxis, np.newaxis, :]
 
 
 # ---------------------------------------------------------------------------
-# Step 9 – Colour grading
+# Step 11 – Colour grading
 # ---------------------------------------------------------------------------
 
 def _colour_grade(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
     hsv = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2HSV).astype(np.float32)
 
-    sat_factor = 1.0 - scale * 0.28
+    sat_factor = 1.0 - scale * 0.30
     hsv[:, :, 1] *= sat_factor
 
     val_shift = float(rng.uniform(-10, 10)) * scale
@@ -419,14 +446,10 @@ def _colour_grade(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 10 – Colour palette drift in LAB
+# Step 12 – Colour palette drift in LAB
 # ---------------------------------------------------------------------------
 
 def _perturb_palette_lab(arr: np.ndarray, scale: float, rng) -> np.ndarray:
-    """
-    Cluster dominant colours in CIE-LAB and drift each cluster slightly.
-    Increased shift magnitude vs. previous version for stronger effect.
-    """
     h, w = arr.shape[:2]
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
 
@@ -453,13 +476,13 @@ def _perturb_palette_lab(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 11 – Tone curve humanisation
+# Step 13 – Tone curve humanisation
 # ---------------------------------------------------------------------------
 
 def _humanize_tone_curve(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     lut = np.arange(256, dtype=np.float32)
     midpoint = float(rng.uniform(100, 156))
-    contrast_boost = float(rng.uniform(0.06, 0.18)) * scale
+    contrast_boost = float(rng.uniform(0.06, 0.20)) * scale
 
     for i in range(256):
         t = i / 255.0
@@ -476,7 +499,7 @@ def _humanize_tone_curve(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 12 – Hand dither
+# Step 14 – Hand dither
 # ---------------------------------------------------------------------------
 
 BAYER_4x4 = np.array([
@@ -500,23 +523,19 @@ def _hand_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 13 – Multi-pass JPEG encode
+# Step 15 – Multi-pass JPEG encode
 # ---------------------------------------------------------------------------
 
 def _multipass_jpeg(img: Image.Image, scale: float, rng) -> Image.Image:
     """
-    Multiple JPEG encode/decode passes at slightly varying quality levels.
-    Each pass randomises the DCT quantisation rounding, compounding changes to
-    the frequency-domain fingerprint. 2 passes at medium, 3 at strong.
-
-    Quality range: 78-86 (perceptually lossless for pixel art but statistically
-    significant for detectors operating on encoded byte streams).
+    3 passes at gentle/medium, 4 at strong. Each round uses a different
+    quality, compounding changes to the DCT fingerprint.
     """
-    n_passes = 3 if scale >= 0.9 else 2
+    n_passes = 4 if scale >= 0.9 else 3
 
     current = img
     for _ in range(n_passes):
-        q = int(rng.integers(78, 87))
+        q = int(rng.integers(72, 87))
         buf = io.BytesIO()
         rgb = current.convert("RGB")
         rgb.save(buf, format="JPEG", quality=q, subsampling=0)
