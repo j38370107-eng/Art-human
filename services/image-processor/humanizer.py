@@ -446,31 +446,24 @@ def _hand_dither(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Step 9 – JPEG encode/decode cycle
+# Step 9 – Luma-split JPEG cycle
 # ---------------------------------------------------------------------------
 
 def _jpeg_cycle(img: Image.Image, scale: float) -> Image.Image:
     """
-    THE most effective step for bypassing AI detectors.
+    Disrupt AI luma statistics aggressively without destroying colors.
 
-    JPEG compression introduces DCT block artifacts that AI detectors strongly
-    associate with camera/scanner origin. We run multiple passes at decreasing
-    quality to compound the statistical shift without visible banding.
+    Strategy: split into Y (luma) and CbCr (chroma) in YCbCr space.
+    - Y channel  → JPEG encode/decode at LOW quality (strong luma quantization
+                   = the DCT block artefacts detectors associate with cameras)
+    - Cb/Cr channels → mild Gaussian noise only, never resampled
+    - Recombine and convert back to RGB
 
-    Intensity mapping (quality, passes):
-      gentle  → q=93, 2 passes
-      medium  → q=88, 3 passes
-      strong  → q=83, 4 passes
+    This preserves hue/saturation (colors look right) while completely
+    breaking the luma statistical fingerprint that AI detectors key on.
 
-    We 2× upscale before JPEG so 8×8 DCT blocks don't visibly smear individual
-    pixels, then LANCZOS-downscale back — this maximises statistical disruption
-    while keeping the pixel art visually intact.
+    Luma quality per intensity: gentle=82, medium=74, strong=68
     """
-    # Quality and pass count scale with intensity
-    base_quality = int(93 - scale * 10)   # 93 → 83
-    base_quality = max(80, min(95, base_quality))
-    n_passes = 2 + int(scale * 2)         # 2 → 4 passes
-
     has_alpha = img.mode == "RGBA"
     if has_alpha:
         alpha = img.split()[3]
@@ -481,21 +474,49 @@ def _jpeg_cycle(img: Image.Image, scale: float) -> Image.Image:
 
     orig_w, orig_h = img_rgb.size
 
-    # 2× upscale — gives DCT blocks room without smearing individual pixels
-    current = img_rgb.resize((orig_w * 2, orig_h * 2), Image.NEAREST)
+    # --- Luma processing ---
+    # Convert to YCbCr and extract Y
+    ycbcr = img_rgb.convert("YCbCr")
+    y, cb, cr = ycbcr.split()
 
+    # 2× upscale Y with nearest (preserves pixel art blocks, gives DCT room)
+    y_up = y.resize((orig_w * 2, orig_h * 2), Image.NEAREST)
+
+    # JPEG encode/decode on Y only at low quality — strong DCT quantization
+    luma_quality = int(82 - scale * 14)   # gentle=76, medium=71, strong=68
+    luma_quality = max(60, min(84, luma_quality))
+    n_passes = 2 + int(scale * 2)         # 2–4 passes
+
+    # Encode Y as grayscale JPEG (no chroma at all)
+    y_current = y_up
     for i in range(n_passes):
-        # Always use 4:4:4 (subsampling=0) — full color resolution preserved.
-        # 4:2:0 destroys chroma; the detector-breaking effect comes from luma
-        # DCT quantization, not from throwing away color information.
-        q = max(82, base_quality - i * 2)
+        q = max(58, luma_quality - i * 3)
         buf = io.BytesIO()
-        current.save(buf, format="JPEG", quality=q, subsampling=0)
+        y_current.save(buf, format="JPEG", quality=q)
         buf.seek(0)
-        current = Image.open(buf).copy()
+        y_current = Image.open(buf).copy()
 
-    # Downscale back to original with LANCZOS
-    final_rgb = current.resize((orig_w, orig_h), Image.LANCZOS)
+    # Downscale Y back, recombine with original Cb/Cr
+    y_final = y_current.resize((orig_w, orig_h), Image.LANCZOS).convert("L")
+
+    # --- Chroma noise ---
+    # Add very small random noise to Cb/Cr to break "perfect AI palette"
+    # without changing perceived hue/saturation (noise ≤ ±6 in 0-255 chroma space)
+    rng = np.random.default_rng()
+    chroma_noise_mag = int(scale * 6)
+
+    def _noise_channel(ch):
+        arr = np.array(ch, dtype=np.int16)
+        noise = rng.integers(-chroma_noise_mag, chroma_noise_mag + 1,
+                             size=arr.shape, dtype=np.int16)
+        return Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8))
+
+    cb_noisy = _noise_channel(cb)
+    cr_noisy = _noise_channel(cr)
+
+    # Merge and convert back to RGB
+    final_ycbcr = Image.merge("YCbCr", (y_final, cb_noisy, cr_noisy))
+    final_rgb = final_ycbcr.convert("RGB")
 
     if has_alpha and alpha is not None:
         final = final_rgb.convert("RGBA")
