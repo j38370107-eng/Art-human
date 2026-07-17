@@ -184,11 +184,13 @@ def _break_flat_regions(arr: np.ndarray, scale: float, rng) -> np.ndarray:
 def _chromatic_aberration(arr: np.ndarray, scale: float, rng) -> np.ndarray:
     """
     Lateral chromatic aberration: R/B channels spatially offset from G.
-    Up to 4px at strong intensity. Strong "photographed through glass" signal.
+    Shift is proportional to image width so it looks subtle on small sprites
+    and on large images alike. Cap at 0.6% of width to stay sub-perceptual.
     """
     h, w = arr.shape[:2]
 
-    shift_px = scale * 4.0
+    # 0.4% of width at strong; never more than 3px on small images
+    shift_px = min(scale * 4.0, max(1.0, w * 0.004 * scale))
     r_dx = float(rng.uniform(shift_px * 0.6, shift_px))
     r_dy = float(rng.uniform(-shift_px * 0.25, shift_px * 0.25))
     b_dx = -r_dx * float(rng.uniform(0.7, 1.0))
